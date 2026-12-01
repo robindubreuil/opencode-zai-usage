@@ -80,21 +80,22 @@ export default Plugin.define({
     let cache: { snapshot: UsageSnapshot; at: number } | undefined
     let inflight: Promise<UsageSnapshot> | undefined
 
-    const refresh = async (): Promise<UsageSnapshot> => {
-      inflight ??= (async () => {
-        const credentials = await resolveCredentials()
-        if (!credentials) throw new CredentialsError()
-        const quota = await fetchQuotaSnapshot(credentials.token, credentials.platform)
-        const snapshot: UsageSnapshot = { ...quota, platform: credentials.platform, fetchedAt: Date.now() }
-        cache = { snapshot, at: Date.now() }
-        await registration.events.emit("refreshed", snapshot)
-        return snapshot
-      })()
-      try {
-        return await inflight
-      } finally {
+    const fetchSnapshot = async (): Promise<UsageSnapshot> => {
+      const credentials = await resolveCredentials()
+      if (!credentials) throw new CredentialsError()
+      const quota = await fetchQuotaSnapshot(credentials.token, credentials.platform)
+      const snapshot: UsageSnapshot = { ...quota, platform: credentials.platform, fetchedAt: Date.now() }
+      cache = { snapshot, at: Date.now() }
+      await registration.events.emit("refreshed", snapshot)
+      return snapshot
+    }
+
+    /** One fetch at a time; concurrent callers share it. The clear-up hangs off the shared promise itself so a late joiner can never drop a newer fetch. */
+    const refresh = (): Promise<UsageSnapshot> => {
+      inflight ??= fetchSnapshot().finally(() => {
         inflight = undefined
-      }
+      })
+      return inflight
     }
 
     const registration = await ctx.rpc.register(ZaiUsageRpc, {
@@ -181,19 +182,22 @@ export default Plugin.define({
       if (!cache || Date.now() - cache.at > minAgeMs) void refresh().catch(() => {})
     }
 
+    // The host honors `types` by registering a typed subscription on its event bus (verified
+    // against the v2.4.3 bundle), so the loop only wakes for these — plus the stream's own
+    // `server.connected`, when a refetch after a reconnect is welcome.
     const controller = new AbortController()
     void (async () => {
-      for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
-        if (event.type === "session.usage.updated" || event.type === "session.idle") {
-          refreshIfStale(REFRESH_MIN_AGE_MS)
-        }
+      for await (const _event of ctx.event.subscribe({ types: ["session.usage.updated", "session.idle"], signal: controller.signal })) {
+        refreshIfStale(REFRESH_MIN_AGE_MS)
       }
     })()
 
     const driftTimer = setInterval(() => refreshIfStale(REFRESH_MIN_AGE_MS), DRIFT_INTERVAL_MS)
 
-    // Prime the badge; a user without Z.ai configured simply sees no badge.
-    void refresh().catch((error) => console.error(`[zai-usage] initial fetch failed: ${explain(error)}`))
+    // Prime the badge. Missing credentials are the normal "Z.ai not set up" case, so they stay quiet.
+    void refresh().catch((error) => {
+      if (!(error instanceof CredentialsError)) console.error(`[zai-usage] initial fetch failed: ${explain(error)}`)
+    })
 
     return () => {
       clearInterval(driftTimer)

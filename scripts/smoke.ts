@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { fetchModelUsage, fetchQuotaSnapshot, fetchToolUsage, type Platform } from "../src/zai"
-import { renderMarkdown } from "../src/render"
+import { badgeLevel, badgeText, renderMarkdown, renderPlain } from "../src/render"
 
 function tokenFromAuthStore(): string | undefined {
   try {
@@ -37,4 +37,10 @@ const [model, tools] = await Promise.all([
   fetchToolUsage(token, platform, signal).catch(() => undefined),
 ])
 
-console.log(renderMarkdown({ ...quota, platform, fetchedAt: Date.now() }, { model, tools, selectedModelID: "glm-5.3", pricing: true }))
+const payload = { ...quota, platform, fetchedAt: Date.now() }
+const options = { model, tools, selectedModelID: "glm-5.4", pricing: true }
+console.log(renderMarkdown(payload, options))
+console.log(`\n--- badge (level ${badgeLevel(payload)}) ---\n${badgeText(payload) ?? "(none)"}`)
+const plain = renderPlain(payload, options)
+console.log("\n--- /zai dialog (plain) ---\n" + plain)
+console.log(`\nwidest dialog line: ${Math.max(...plain.split("\n").map((line) => line.length))} columns`)

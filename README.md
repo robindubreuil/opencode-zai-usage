@@ -11,9 +11,12 @@ surgery, no extra agent round-trips, zero runtime dependencies.
   each with percentage, progress bar, and reset time, plus derived absolute
   credits for your plan tier. `detail: true` adds the 24-hour model/tool
   breakdown and a pricing reference block.
-- **Status-line badge** — `ZAI 21% · 2h 41m` in the prompt footer, always
-  current (refreshed as usage events land), color-coded at 60% and 90%, with a
-  `· peak` marker during peak hours. Zero model calls.
+- **Status-line badge** — `ZAI 21% · 2h 41m · wk 1% · 5d 3h` in the prompt
+  footer (5-hour and weekly window, each with its reset countdown), always
+  current (refreshed as usage events land). Color-coded at 60% and 90% of
+  whichever window is closest to its limit, with a `· peak` marker during
+  peak hours. Zero model calls, and it re-syncs on its own after a service
+  restart.
 - **`/zai` command** — instant dialog with the full quota table, credits, and
   pricing (your selected model highlighted). Zero model calls.
 
@@ -27,9 +30,10 @@ credits from the plan tier the API reports (Lite 2,000/10,000, Pro
 - Peak hours are Mon–Fri 14:00–18:00 SGT; everything else is off-peak at
   0.5× credits. The badge flags peak windows and the dialog counts down to
   the next transition.
-- Model credit multipliers (GLM-5.3: 6.9/1.7/24, Flash: 2.3/0.56/8 for
-  input/cached/output) and the MCP per-call cost (1.2) come from the docs,
-  including the documented routing of older model names.
+- Model credit multipliers (GLM-5.4: 4.6/1.1/16, GLM-5.3: 6.9/1.7/24,
+  GLM-5.3-Flash: 2.3/0.56/8 for input/cached/output) and the MCP per-call
+  cost (1.2) come from the docs. While the limited-time Flash offer is
+  running (Nov 24 – Dec 24, 2026), the dialog also notes its 0.5× rate.
 
 These constants live in `src/pricing.ts` with their source and check date —
 quota percentages always come live from the API, and static values are never

@@ -1,7 +1,7 @@
 /**
  * GLM Coding Plan pricing facts.
  *
- * Source of truth: https://docs.z.ai/devpack/overview (checked 2026-10).
+ * Source of truth: https://docs.z.ai/devpack/overview (checked 2026-12).
  * These are reference values for display only — never used to fabricate
  * live quota numbers, which always come from the monitoring API.
  *
@@ -15,20 +15,27 @@ export interface Multipliers {
   readonly output: number
 }
 
-/** Credit multipliers per model, keyed by normalized model id. */
+/** Standard credit multipliers per model, keyed by normalized model id. */
 export const MODEL_MULTIPLIERS: Readonly<Record<string, Multipliers>> = {
+  "glm-5.4": { input: 4.6, cached: 1.1, output: 16 },
   "glm-5.3": { input: 6.9, cached: 1.7, output: 24 },
   "glm-5.3-flash": { input: 2.3, cached: 0.56, output: 8 },
 }
 
-/** Documented automatic routing of older model requests. */
+/**
+ * Limited-time offer on docs.z.ai (Nov 24 – Dec 24, 2026): GLM-5.3-Flash
+ * usage charged at half its standard rate. The promo line drops out on its own.
+ */
+export const FLASH_PROMO = { rate: 0.5, endsAt: Date.UTC(2026, 11, 25) } as const
+
+/** Older model ids mapped onto their current successor, so legacy ids still get a multiplier. */
 const MODEL_ALIASES: Readonly<Record<string, string>> = {
   "glm-5.2": "glm-5.3",
   "glm-5.1": "glm-5.3",
   "glm-4.7": "glm-5.3-flash",
 }
 
-/** Resolve a model id to its canonical multiplier table key, following documented routing. */
+/** Resolve a model id to its canonical multiplier table key. */
 export function canonicalModel(modelID: string): string | undefined {
   const normalized = modelID.toLowerCase().split(/[#?]/)[0].trim().split("/").pop()!.trim()
   return normalized in MODEL_MULTIPLIERS ? normalized : MODEL_ALIASES[normalized]
@@ -36,12 +43,9 @@ export function canonicalModel(modelID: string): string | undefined {
 
 /** Display names for the multiplier table keys. */
 export const MODEL_NAMES: Readonly<Record<string, string>> = {
+  "glm-5.4": "GLM-5.4",
   "glm-5.3": "GLM-5.3",
   "glm-5.3-flash": "GLM-5.3-Flash",
-}
-
-export function multipliersFor(modelID: string): Multipliers | undefined {
-  return MODEL_MULTIPLIERS[canonicalModel(modelID) ?? ""]
 }
 
 export interface PlanCredits {

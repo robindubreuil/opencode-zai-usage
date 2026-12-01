@@ -4,15 +4,15 @@
  * Pure module. Four surfaces, one set of formatting helpers:
  *  - renderMarkdown  → `zai_usage` tool output (token-efficient markdown)
  *  - renderPlain     → `/zai` TUI dialog (aligned plain text)
- *  - badgeText       → status-line badge (`ZAI 21% · 2h 41m`)
+ *  - badgeText       → status-line badge (`ZAI 21% · 2h 41m · wk 1% · 5d 3h`)
  *
  * Quota limits are credit allowances (see docs.z.ai/devpack/overview), so
  * windows are labelled as credits and absolute values are derived from the
  * plan tier reported by the API — never invented.
  */
 
-import type { ModelUsage, QuotaSnapshot, ToolUsage } from "./zai"
-import { MCP_CREDIT_PER_CALL, MODEL_MULTIPLIERS, MODEL_NAMES, OFF_PEAK_RATE, PLAN_CREDITS, canonicalModel, peakStatus } from "./pricing"
+import type { ModelUsage, QuotaSnapshot, ToolUsage, WindowUsage } from "./zai"
+import { FLASH_PROMO, MCP_CREDIT_PER_CALL, MODEL_MULTIPLIERS, MODEL_NAMES, OFF_PEAK_RATE, PLAN_CREDITS, canonicalModel, peakStatus } from "./pricing"
 
 export interface UsagePayload extends QuotaSnapshot {
   readonly platform?: "global" | "cn"
@@ -82,6 +82,11 @@ function monthDay(at: number): string {
 function resetCell(resetAt: number | undefined, now: number): string {
   if (resetAt === undefined || resetAt <= now) return "—"
   return `${countdown(resetAt - now)} (${clock(resetAt, now)})`
+}
+
+/** The time-boxed Flash discount (`GLM-5.3-Flash · 0.5× credits until Dec 24`), or nothing once the offer has ended. */
+function promoLine(now: number): string | undefined {
+  return now < FLASH_PROMO.endsAt ? `GLM-5.3-Flash · ${FLASH_PROMO.rate}× credits until Dec 24` : undefined
 }
 
 function titleCase(value: string): string {
@@ -164,6 +169,8 @@ function pricingLines(selectedModelID: string | undefined, now: number, plain: b
     const line = modelLine(key, key === selectedKey, plain)
     if (line) lines.push(line)
   }
+  const promo = promoLine(now)
+  if (promo) lines.push(`- Promo (limited-time offer): ${promo}`)
   lines.push(`- MCP tools (search/reader/zread): ${MCP_CREDIT_PER_CALL} credits/call`)
   return lines
 }
@@ -214,7 +221,8 @@ export function renderMarkdown(payload: UsagePayload, options: MarkdownOptions =
 
 function pricingPlain(selectedModelID: string | undefined, now: number): string[] {
   const status = peakStatus(now)
-  const transition = `${clock(status.transitionsAt, now)} (in ${countdown(status.transitionsAt - now)})`
+  // SGT, to match the legend line right below it; the countdown carries the local "when".
+  const transition = `${sgtClock(status.transitionsAt)} SGT (in ${countdown(status.transitionsAt - now)})`
   const lines = [
     status.peak ? `Peak 1× · ends ${transition}` : `Off-peak 0.5× · next peak ${transition}`,
     "  peak = Mon–Fri 14:00–18:00 SGT · docs.z.ai",
@@ -225,6 +233,8 @@ function pricingPlain(selectedModelID: string | undefined, now: number): string[
     const prefix = key === selectedKey ? "* " : ""
     lines.push(`${prefix}${MODEL_NAMES[key] ?? key} · in ${entry.input} · cached ${entry.cached} · out ${entry.output}`)
   }
+  const promo = promoLine(now)
+  if (promo) lines.push(`Promo · ${promo}`)
   const legend = selectedKey !== undefined ? " · * = selected" : ""
   lines.push(`MCP tools · ${MCP_CREDIT_PER_CALL} credits/call${legend}`)
   return lines
@@ -266,19 +276,23 @@ export function renderPlain(payload: UsagePayload, options: PlainOptions = {}): 
 // Status-line badge
 // ---------------------------------------------------------------------------
 
-/** Compact badge driven by the 5h window (weekly as fallback). */
-export function badgeText(payload: UsagePayload, now: number = Date.now()): string | undefined {
-  const window = payload.fiveHour ?? payload.weekly
-  if (!window) return undefined
-  const pct = Math.round(window.percentage)
+/** `<pct>%` plus the reset countdown while it is still in the future. */
+function windowText(window: WindowUsage, now: number): string {
   const suffix = window.resetAt !== undefined && window.resetAt > now ? ` · ${countdown(window.resetAt - now)}` : ""
-  const peak = peakStatus(now).peak ? " · peak" : ""
-  return `ZAI ${pct}%${suffix}${peak}`
+  return `${Math.round(window.percentage)}%${suffix}`
 }
 
-/** Badge color thresholds on the same window the badge shows. */
+/** Compact badge: the 5h window, then the weekly one — `ZAI 21% · 2h 41m · wk 1% · 5d 3h`. */
+export function badgeText(payload: UsagePayload, now: number = Date.now()): string | undefined {
+  const fiveHour = payload.fiveHour ? windowText(payload.fiveHour, now) : undefined
+  const weekly = payload.weekly ? `wk ${windowText(payload.weekly, now)}` : undefined
+  if (!fiveHour && !weekly) return undefined
+  return `ZAI ${[fiveHour, weekly, peakStatus(now).peak && "peak"].filter(Boolean).join(" · ")}`
+}
+
+/** Badge color from the most consumed window, so a busy week still turns the badge mid-window. */
 export function badgeLevel(payload: UsagePayload): "normal" | "warning" | "error" {
-  const percentage = payload.fiveHour?.percentage ?? payload.weekly?.percentage ?? 0
+  const percentage = Math.max(payload.fiveHour?.percentage ?? 0, payload.weekly?.percentage ?? 0)
   if (percentage >= 90) return "error"
   if (percentage >= 60) return "warning"
   return "normal"

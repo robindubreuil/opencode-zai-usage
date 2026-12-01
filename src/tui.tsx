@@ -14,6 +14,35 @@ import { badgeLevel, badgeText, renderPlain } from "./render"
 const BADGE_MAX_AGE_MS = 60_000
 const DIALOG_MAX_AGE_MS = 15_000
 
+/**
+ * Right after startup the server is still booting: TUI RPC calls are
+ * location-less, so the server resolves them against its default location,
+ * which loads lazily on that very request. Until its plugins are registered
+ * (~1.4 s observed on a cold start) the call fails with `rpc.unavailable`; the
+ * very first request can instead be answered with HTTP 503 `service_starting`.
+ * Both are worth retrying; everything else is a real answer.
+ */
+const RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000]
+/** Pause before re-subscribing to the event stream after it drops. */
+const RECONNECT_DELAY_MS = 2_000
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** RPC failures arrive as plain `{ type, message, data? }` objects; transport failures as `Error`s. */
+const failureType = (error: unknown): string | undefined => {
+  const type = (error as { type?: unknown } | null | undefined)?.type
+  return typeof type === "string" ? type : undefined
+}
+
+/** Undeclared HTTP statuses surface as `ClientError`s with the status under `cause`. */
+const httpStatus = (error: unknown): number | undefined => {
+  const candidate = error as { name?: unknown; reason?: unknown; cause?: { status?: unknown } } | null | undefined
+  if (candidate?.name !== "ClientError" || candidate.reason !== "UnexpectedStatus") return undefined
+  return typeof candidate.cause?.status === "number" ? candidate.cause.status : undefined
+}
+
+const booting = (error: unknown): boolean => failureType(error) === "rpc.unavailable" || httpStatus(error) === 503
+
 const describe = (error: unknown): string => {
   const candidate = error as { data?: { message?: string }; message?: string }
   return candidate?.data?.message ?? candidate?.message ?? "Usage is unavailable right now. Try again in a moment."
@@ -30,19 +59,48 @@ export default Plugin.define({
     const [tick, setTick] = createSignal(0)
     const timer = setInterval(() => setTick((value) => value + 1), 60_000)
 
+    const get = async (maxAgeMs: number): Promise<UsageSnapshot> => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return (await zai.get({ maxAgeMs })) as unknown as UsageSnapshot
+        } catch (error) {
+          const delay = RETRY_DELAYS_MS[attempt]
+          if (delay === undefined || !booting(error)) throw error
+          await sleep(delay)
+        }
+      }
+    }
+
     const pull = async (maxAgeMs: number) => {
       try {
-        setSnapshot((await zai.get({ maxAgeMs })) as unknown as UsageSnapshot)
-      } catch {
-        setSnapshot(undefined)
+        setSnapshot(await get(maxAgeMs))
+      } catch (error) {
+        // Keep the last known badge through transient failures; hide it only when Z.ai is not configured.
+        if (failureType(error) === "no_credentials") setSnapshot(undefined)
       }
     }
     void pull(BADGE_MAX_AGE_MS)
 
     // The server refreshes after each session goes idle and pushes updates.
-    const unsubscribe = zai.events.on("refreshed", (event) => {
-      setSnapshot(event.data as unknown as UsageSnapshot)
-    })
+    // The client's `events.on` gives up after the first failure, so drive the
+    // stream ourselves: whenever it drops (boot race, server restart), wait,
+    // re-pull, and subscribe again.
+    const stream = new AbortController()
+    const listen = async () => {
+      for (;;) {
+        try {
+          for await (const event of zai.events.subscribe("refreshed", { signal: stream.signal })) {
+            setSnapshot(event.data as unknown as UsageSnapshot)
+          }
+        } catch {
+          // Dropped while the server was unavailable.
+        }
+        if (stream.signal.aborted) return
+        await sleep(RECONNECT_DELAY_MS)
+        void pull(BADGE_MAX_AGE_MS)
+      }
+    }
+    void listen()
 
     const removeSlot = context.ui.slot({
       append: "prompt.footer.status",
@@ -73,19 +131,14 @@ export default Plugin.define({
           slash: { name: "zai" },
           run: async () => {
             try {
-              const fresh = (await zai.get({ maxAgeMs: DIALOG_MAX_AGE_MS })) as unknown as UsageSnapshot
+              const fresh = await get(DIALOG_MAX_AGE_MS)
               setSnapshot(fresh)
-              const shown = context.ui.dialog.alert({
+              // Widest line of the plain render is 49 columns, inside the 54-column content area
+              // of the default `medium` dialog (measured against the v2.4.3 TUI).
+              await context.ui.dialog.alert({
                 title: "Z.ai Coding Plan",
                 message: renderPlain(fresh, { selectedModelID: context.ui.model.current()?.modelID }),
               })
-              // Presentation hint only — content is already narrow-safe if unsupported.
-              try {
-                context.ui.dialog.set({ size: "large" })
-              } catch {
-                // Best effort.
-              }
-              await shown
             } catch (error) {
               await context.ui.dialog.alert({ title: "Z.ai usage", message: describe(error) })
             }
@@ -96,7 +149,7 @@ export default Plugin.define({
 
     return () => {
       clearInterval(timer)
-      unsubscribe()
+      stream.abort()
       removeSlot()
     }
   },
