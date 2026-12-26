@@ -98,7 +98,11 @@ type-checked against the plugin SDK, and tested on 2.6.7.
 A tag stays where it is, so `opencode plugin update` finds nothing newer. To
 upgrade, remove the old spec and add the new tag — `opencode plugin remove`
 takes the spec exactly as configured, tag included. `opencode plugin list`
-shows what is installed.
+shows what is installed. To follow the 0.2.x releases on its own, install
+`robindubreuil/opencode-zai-usage#semver:^0.2.0` instead: OpenCode resolves a
+version range whenever its plugins start — at server start, after a
+configuration change, then every 24 hours — and takes in the newest matching
+release without being asked.
 
 Prefer manual configuration? Reference the tag (or a local checkout) in
 `~/.config/opencode/opencode.json`:
