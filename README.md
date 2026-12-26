@@ -17,8 +17,13 @@ round-trips, zero runtime dependencies.
   footer (5-hour and weekly window, each with its reset countdown), always
   current (refreshed as usage events land). Color-coded at 60% and 90% of
   whichever window is closest to its limit, with a `· peak` marker during
-  peak hours and `· resume 14:03` while sessions wait for a reset. Zero model
-  calls, and it re-syncs on its own after a service restart.
+  peak hours and `· resume 14:03` while sessions wait for a reset. It sits
+  beside the working directory in the status row and steps down as that space
+  narrows: the peak tag and the weekly countdown go first, then the 5-hour
+  countdown, the weekly share, down to `ZAI 21%` (nothing below 8 columns).
+  While sessions wait, the resume time outlasts every other tag
+  (`ZAI · resume 14:03`). Zero model calls, and it re-syncs on its own after a
+  service restart.
 - **`/zai` command** — instant dialog with the full quota table, credits, and
   pricing (your selected model highlighted). Zero model calls.
 - **Auto-resume** — a step that hits a Z.ai quota limit is held until the
@@ -67,6 +72,11 @@ While a session is held, the badge shows `· resume 14:03` (`×2` when more
 wait) and turns amber instead of red; `/zai` lists the holds. The wait belongs
 to the session — `Esc` stops it — and the badge clears when it resumes.
 
+**Off-peak by choice.** Credits cost half outside peak hours, so with the
+[`deferPeak`](#options) option a session whose reset falls inside them is not
+resumed into the peak: it waits until peak ends, at most four hours longer,
+and the badge shows that later time. Global plan only.
+
 **Models can wait too.** While a window is exhausted, every `zai_usage` report
 ends with one line saying so. Calling it with `wait: true` blocks until the
 reset (at most six hours away), re-checking every minute — waiting sessions
@@ -102,19 +112,22 @@ setup.
 Z.ai monitoring API            OpenCode server                TUI
 ────────────────────           ─────────────────              ─────────────────
  /api/monitor/usage/  ──fetch──▶ zai-usage plugin   ──RPC──▶  badge + /zai
- quota/limit               (credentials · TTL cache ·          dialog
- model-usage *             idle-refresh)
+ quota/limit               (credentials · shared cache ·       dialog
+ model-usage *             usage events)
  tool-usage  *
 ```
 
 - **Credentials** come from OpenCode's integration layer
   (`ctx.integration.connection`), never from parsing files. Falls back to
   `ZHIPU_API_KEY` (or legacy `ZAI_API_KEY`) when no connection exists.
-- **One fetch, many consumers**: a shared TTL cache (60s default) backed by
-  in-flight deduplication serves the tool, badge, and dialog. The cache also
-  refreshes on `session.usage.updated` — every model call of every session,
-  including parallel ones — with a 5-minute drift floor for usage that happens
-  outside this instance, all capped at one fetch per 30s.
+- **One fetch, many consumers**: one quota cache per account for the whole
+  server process. OpenCode loads the plugin once per project directory, and
+  every copy shares that cache, with in-flight deduplication, to serve the
+  tool, the badge, the dialog and the retry decisions. Usage events
+  (`session.usage.updated` — every model call of every session, including
+  parallel ones — and the end of each run) refresh it, at most one fetch per
+  30 s across the process; a 5-minute refresh covers usage made elsewhere, and
+  each waited-for reset is followed by one refresh of its own.
 - **The API key never leaves the server plugin.** The TUI talks to it over
   the plugin RPC channel and receives parsed snapshots only.
 - **Only percentages are reported for token windows** — the monitoring API
@@ -129,14 +142,20 @@ Z.ai monitoring API            OpenCode server                TUI
 
 Both Z.ai global (`api.z.ai`, integrations `zai-coding-plan`/`zai`) and China
 (`open.bigmodel.cn`, integrations `zhipuai-coding-plan`/`zhipuai`) are
-supported and detected from whichever integration you connected. For env-var
-users on the China endpoint, set the platform:
+supported and detected from whichever integration you connected. Env-var
+users on the China endpoint set the [`platform` option](#options).
+
+## Options
 
 ```jsonc
 {
-  "plugins": [{ "package": "opencode-zai-usage", "options": { "platform": "cn" } }]
+  "plugins": [{ "package": "opencode-zai-usage", "options": { "platform": "cn", "deferPeak": true } }]
 }
 ```
+
+- `platform` — `"cn"` or `"global"` (default), for the env-var route only.
+- `deferPeak` — `true` holds sessions through peak hours; see
+  [Off-peak by choice](#resumes-on-its-own).
 
 ## Development
 
