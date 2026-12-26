@@ -317,8 +317,8 @@ export function renderPlain(payload: UsagePayload, options: PlainOptions = {}): 
 // ---------------------------------------------------------------------------
 
 /** `<pct>%` plus the reset countdown while it is still in the future. */
-function windowText(window: WindowUsage, now: number): string {
-  const suffix = window.resetAt !== undefined && window.resetAt > now ? ` · ${countdown(window.resetAt - now)}` : ""
+function windowText(window: WindowUsage, now: number, withReset = true): string {
+  const suffix = withReset && window.resetAt !== undefined && window.resetAt > now ? ` · ${countdown(window.resetAt - now)}` : ""
   return `${Math.round(window.percentage)}%${suffix}`
 }
 
@@ -327,14 +327,27 @@ function liveWaiting(waiting: readonly Waiting[], now: number): Waiting[] {
   return waiting.filter((entry) => entry.at > now).sort((a, b) => a.at - b.at)
 }
 
-/** Compact badge: the 5h window, then the weekly one — `ZAI 21% · 2h 41m · wk 1% · 5d 3h` — plus the resume time while sessions wait. */
+/**
+ * Compact badge for the footer's status slot, which is some 38 columns wide.
+ * At rest the 5-hour window, then the weekly one: `ZAI 21% · 2h 41m · wk 1% · 5d 3h`.
+ * While sessions wait, when they resume takes the countdowns' place — it is
+ * the reset that matters now: `ZAI 21% · wk 1% · resume 19:39`.
+ */
 export function badgeText(payload: UsagePayload, now: number = Date.now(), waiting: readonly Waiting[] = []): string | undefined {
-  const fiveHour = payload.fiveHour ? windowText(payload.fiveHour, now) : undefined
-  const weekly = payload.weekly ? `wk ${windowText(payload.weekly, now)}` : undefined
+  const fiveHour = payload.fiveHour
+  const weekly = payload.weekly
   if (!fiveHour && !weekly) return undefined
   const held = liveWaiting(waiting, now)
   const resume = held.length > 0 ? `resume ${clock(held[0].at, now)}${held.length > 1 ? ` ×${held.length}` : ""}` : undefined
-  return `ZAI ${[fiveHour, weekly, peakStatus(now).peak && "peak", resume].filter(Boolean).join(" · ")}`
+  const withReset = resume === undefined
+  return `ZAI ${[
+    fiveHour && windowText(fiveHour, now, withReset),
+    weekly && `wk ${windowText(weekly, now, withReset)}`,
+    peakStatus(now).peak && "peak",
+    resume,
+  ]
+    .filter(Boolean)
+    .join(" · ")}`
 }
 
 /** Badge color from the most consumed window, so a busy week still turns the badge mid-window. A session on hold is handled, so it warns rather than alarms. */

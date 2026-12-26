@@ -12,6 +12,7 @@ import { createSignal } from "solid-js"
 import { ZaiUsageRpc, type UsageSnapshot, type WaitingList } from "./rpc"
 import type { Waiting } from "./retry"
 import { badgeLevel, badgeText, renderPlain } from "./render"
+import { peakStatus } from "./pricing"
 
 const BADGE_MAX_AGE_MS = 60_000
 const DIALOG_MAX_AGE_MS = 15_000
@@ -89,16 +90,39 @@ export default Plugin.define({
     const [snapshot, setSnapshot] = createSignal<UsageSnapshot | undefined>(undefined)
     // Sessions the server put on hold until a quota reset; the badge shows when they resume.
     const [waiting, setWaiting] = createSignal<readonly Waiting[]>([])
-    // Ticker so countdowns in the badge stay fresh even between refreshes.
+    // Countdowns, peak hours and wake times pass on their own schedule: one
+    // timer, re-armed for whichever comes next, re-renders the badge right then.
     const [tick, setTick] = createSignal(0)
-    const timer = setInterval(() => {
-      setTick((value) => value + 1)
-      // A wake time that has passed means the session is asking again; the server's next event tells the rest.
-      setWaiting((list) => {
+    let due: NodeJS.Timeout | undefined
+    /** The instant a countdown to `resetAt` next changes: its minute marks are set by the reset, not by the wall clock. */
+    const nextFlip = (resetAt: number | undefined, now: number): number | undefined =>
+      resetAt === undefined || resetAt <= now ? undefined : resetAt - Math.floor((resetAt - now) / 60_000) * 60_000
+    const arm = (list: readonly Waiting[]) => {
+      clearTimeout(due)
+      const now = Date.now()
+      const current = snapshot()
+      const upcoming = [nextFlip(current?.fiveHour?.resetAt, now), nextFlip(current?.weekly?.resetAt, now), peakStatus(now).transitionsAt, ...list.map((entry) => entry.at)].filter(
+        (at): at is number => at !== undefined && at > now,
+      )
+      if (upcoming.length === 0) return
+      due = setTimeout(() => {
+        setTick((value) => value + 1)
+        // A wake time that has passed means the session is asking again; the server's next event tells the rest.
         const live = list.filter((entry) => entry.at > Date.now())
-        return live.length === list.length ? list : live
-      })
-    }, 60_000)
+        if (live.length !== list.length) setWaiting(live)
+        arm(live)
+      }, Math.min(...upcoming) - now + 1)
+    }
+    /** New numbers: show them, and look out for their next change. */
+    const showSnapshot = (fresh: UsageSnapshot | undefined) => {
+      setSnapshot(fresh)
+      arm(waiting())
+    }
+    /** A new waiting list: show it, and wake at its soonest resume. */
+    const showWaiting = (list: readonly Waiting[]) => {
+      setWaiting(list)
+      arm(list)
+    }
 
     /** One RPC call through the retry ladder above; any other failure propagates at once. */
     async function attempt<T>(run: () => Promise<T>, retries = RETRY_DELAYS_MS.length): Promise<T> {
@@ -126,19 +150,17 @@ export default Plugin.define({
     /** Refresh the badge; resolves false only when the server stayed unreachable. */
     const pull = async (maxAgeMs: number, retries?: number): Promise<boolean> => {
       try {
-        setSnapshot(await get(maxAgeMs, retries))
+        showSnapshot(await get(maxAgeMs, retries))
         return true
       } catch (error) {
         // Keep the last known badge through transient failures; hide it only when Z.ai is not configured.
-        if (failureType(error) === "no_credentials") setSnapshot(undefined)
+        if (failureType(error) === "no_credentials") showSnapshot(undefined)
         return settle(error)
       }
     }
     const pullWaiting = async (retries?: number): Promise<boolean> => {
       try {
-        setWaiting(
-          (await attempt(async () => (await zai.waiting({}, untilDisposed)) as unknown as WaitingList, retries)).waiting,
-        )
+        showWaiting((await attempt(async () => (await zai.waiting({}, untilDisposed)) as unknown as WaitingList, retries)).waiting)
         return true
       } catch (error) {
         return settle(error)
@@ -170,8 +192,8 @@ export default Plugin.define({
     const listen = async (event: "refreshed" | "waiting", signal: AbortSignal) => {
       try {
         for await (const update of await zai.events.subscribe(event, { signal })) {
-          if (event === "refreshed") setSnapshot(update.data as unknown as UsageSnapshot)
-          else setWaiting((update.data as unknown as WaitingList).waiting)
+          if (event === "refreshed") showSnapshot(update.data as unknown as UsageSnapshot)
+          else showWaiting((update.data as unknown as WaitingList).waiting)
         }
       } catch {
         // Dropped while the server was unavailable.
@@ -212,7 +234,13 @@ export default Plugin.define({
             : level === "warning"
               ? theme.text.feedback.warning.base
               : theme.text.muted
-        return <text fg={fg}>{text}</text>
+        return (
+          <box style={{ flexShrink: 0 }}>
+            <text fg={fg} wrapMode="none">
+              {text}
+            </text>
+          </box>
+        )
       },
     })
 
@@ -228,7 +256,7 @@ export default Plugin.define({
           run: async () => {
             try {
               const fresh = await get(DIALOG_MAX_AGE_MS)
-              setSnapshot(fresh)
+              showSnapshot(fresh)
               // Widest line of the plain render is 49 columns, inside the 54-column content area
               // of the default `medium` dialog (measured against the v2.4.3 TUI).
               await context.ui.dialog.alert({
@@ -244,7 +272,7 @@ export default Plugin.define({
     }))
 
     return () => {
-      clearInterval(timer)
+      clearTimeout(due)
       stream.abort()
       removeSlot()
     }
