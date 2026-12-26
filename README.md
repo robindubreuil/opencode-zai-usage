@@ -20,7 +20,8 @@ round-trips, zero runtime dependencies.
   peak hours and `· resume 14:03` while sessions wait for a reset. It sits
   beside the working directory in the status row and steps down as that space
   narrows: the peak tag and the weekly countdown go first, then the 5-hour
-  countdown, the weekly share, down to `ZAI 21%` (nothing below 8 columns).
+  countdown, the weekly share, down to `ZAI 21%` (nothing below 8 columns),
+  and steps back up as room returns.
   While sessions wait, the resume time outlasts every other tag
   (`ZAI · resume 14:03`). Zero model calls, and it re-syncs on its own after a
   service restart.
@@ -46,8 +47,9 @@ credits from the plan tier the API reports (Lite 2,000/10,000, Pro
 
 These constants live in `src/pricing.ts` with their source and check date —
 quota percentages always come live from the API, and static values are never
-mixed into live numbers. The China plan (open.bigmodel.cn) has different,
-undocumented terms, so pricing is global-plan only.
+mixed into live numbers. The China plan publishes the same table and the
+same peak hours (docs.bigmodel.cn/cn/coding-plan/overview), so everything
+here applies to both.
 
 ## Resumes on its own
 
@@ -75,7 +77,7 @@ to the session — `Esc` stops it — and the badge clears when it resumes.
 **Off-peak by choice.** Credits cost half outside peak hours, so with the
 [`deferPeak`](#options) option a session whose reset falls inside them is not
 resumed into the peak: it waits until peak ends, at most four hours longer,
-and the badge shows that later time. Global plan only.
+and the badge shows that later time.
 
 **Models can wait too.** While a window is exhausted, every `zai_usage` report
 ends with one line saying so. Calling it with `wait: true` blocks until the
@@ -86,20 +88,25 @@ share one check — and returns fresh numbers under a headline such as
 ## Install
 
 ```sh
-opencode plugin add opencode-zai-usage
+opencode plugin add robindubreuil/opencode-zai-usage#v0.2.1
 ```
 
-One command: installs the package and registers it in your global OpenCode
-configuration. Updates and removal are managed the same way
-(`opencode plugin update`, `opencode plugin remove`, `opencode plugin list`).
+One command: installs the plugin at that tag and registers it in your global
+OpenCode configuration. Needs OpenCode 2.2.3 or newer: the plugin is
+type-checked against the plugin SDK, and tested on 2.6.7.
 
-Prefer manual configuration? Reference the package (or a local checkout) in
+A tag stays where it is, so `opencode plugin update` finds nothing newer. To
+upgrade, remove the old spec and add the new tag — `opencode plugin remove`
+takes the spec exactly as configured, tag included. `opencode plugin list`
+shows what is installed.
+
+Prefer manual configuration? Reference the tag (or a local checkout) in
 `~/.config/opencode/opencode.json`:
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["opencode-zai-usage"] // or: "/absolute/path/to/opencode-zai-usage"
+  "plugins": ["robindubreuil/opencode-zai-usage#v0.2.1"] // or: "/absolute/path/to/opencode-zai-usage"
 }
 ```
 
@@ -149,7 +156,7 @@ users on the China endpoint set the [`platform` option](#options).
 
 ```jsonc
 {
-  "plugins": [{ "package": "opencode-zai-usage", "options": { "platform": "cn", "deferPeak": true } }]
+  "plugins": [{ "package": "robindubreuil/opencode-zai-usage#v0.2.1", "options": { "platform": "cn", "deferPeak": true } }]
 }
 ```
 
@@ -172,8 +179,9 @@ integration layer, and is skipped without a token.
 **Local loading**: directory plugins need entry files at the package root, so
 `index.ts` and `tui.tsx` re-export from `src/` (they are excluded from the npm
 package via `files`, where `exports` takes over). Point `plugins` at this
-directory, restart the service, and check with `opencode plugin list` or
-`opencode api get /api/plugin`.
+directory and restart the service; `opencode plugin list` and
+`opencode api get /api/plugin` know it a few seconds after the restart — about
+ten on a fresh clone, while the plugins load.
 
 ## License
 
