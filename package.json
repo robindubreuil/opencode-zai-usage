@@ -1,6 +1,6 @@
 {
   "name": "opencode-zai-usage",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Z.ai GLM Coding Plan quota & usage for OpenCode — one token-efficient tool, a live status-line badge, and sessions that resume on their own after a quota limit.",
   "license": "MIT",
