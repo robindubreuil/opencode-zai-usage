@@ -166,26 +166,29 @@ export default Plugin.define({
       void registration.events.emit("refreshed", snapshot).catch(() => {})
     }
 
-    /** The current account's snapshot, fetching when the cache is older than `minAgeMs`. */
+    /**
+     * The current account's snapshot, fetching when the cache is older than
+     * `minAgeMs`. The account is settled first on every call, so a switch or a
+     * logout is seen at once — never a snapshot of the account just left.
+     */
     const sync = async (minAgeMs: number): Promise<UsageSnapshot> => {
       const credentials = await resolveCredentials()
       if (!credentials) throw new CredentialsError()
-      current = QuotaStore.open(credentials)
-      const snapshot = await current.get(minAgeMs, (onSkew) => fetchQuotaSnapshot(credentials.token, credentials.platform, undefined, onSkew))
+      const store = QuotaStore.open(credentials)
+      // Another account than last time: its newest snapshot is news, however old.
+      if (store !== current) announced = undefined
+      current = store
+      const snapshot = await store.get(minAgeMs, (onSkew) => fetchQuotaSnapshot(credentials.token, credentials.platform, undefined, onSkew))
+      // The account changed while the fetch was out: those numbers are not ours to show.
+      if (current !== store) return sync(minAgeMs)
       announce(snapshot)
       return snapshot
     }
 
-    /** Fresh from the cache; anything older re-confirms the account and fetches. */
-    const get = async (maxAgeMs: number): Promise<UsageSnapshot> => current?.peek(maxAgeMs) ?? sync(maxAgeMs)
     const refresh = (): Promise<UsageSnapshot> => sync(0)
 
     /** Fetch when the cache is older than `minAgeMs`; a failure waits for the next trigger. A newer snapshot another location fetched is passed on without one. */
-    const refreshIfStale = (minAgeMs: number) => {
-      const cached = current?.peek(minAgeMs)
-      if (cached) announce(cached)
-      else void sync(minAgeMs).catch(() => {})
-    }
+    const refreshIfStale = (minAgeMs: number) => void sync(minAgeMs).catch(() => {})
 
     /** Keeps the numbers current however quiet this location is. */
     const driftTimer = setInterval(() => refreshIfStale(DRIFT_MIN_AGE_MS), DRIFT_INTERVAL_MS)
@@ -196,7 +199,7 @@ export default Plugin.define({
         const maxAgeMs =
           typeof raw.maxAgeMs === "number" && Number.isFinite(raw.maxAgeMs) && raw.maxAgeMs >= 0 ? raw.maxAgeMs : 60_000
         try {
-          return await get(maxAgeMs)
+          return await sync(maxAgeMs)
         } catch (error) {
           const message = explain(error)
           if (error instanceof CredentialsError) return context.error("no_credentials", message, { message })
@@ -362,7 +365,7 @@ export default Plugin.define({
           let snapshot: UsageSnapshot
           try {
             // A wait starts from fresh numbers whatever the cache says.
-            snapshot = await get(wait ? 0 : TOOL_MAX_AGE_MS)
+            snapshot = await sync(wait ? 0 : TOOL_MAX_AGE_MS)
           } catch (error) {
             throw new Error(explain(error))
           }

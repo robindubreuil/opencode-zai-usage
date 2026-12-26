@@ -30,14 +30,24 @@ export class ZaiError extends Error {
   }
 }
 
-/** An error as plain data: a fetch shared across locations can fail in another location's module copy, whose `instanceof` knows no `ZaiError`. */
+/**
+ * An error as plain data: a fetch shared across locations can fail in another
+ * location's module copy, whose `ZaiError` class this copy has never seen. So
+ * a failure is recognised by what it says it is — its name and a known kind —
+ * never by `instanceof`.
+ */
 export interface Failure {
   readonly kind?: FailureKind
   readonly message: string
 }
 
-export const failureOf = (error: unknown): Failure =>
-  error instanceof ZaiError ? { kind: error.kind, message: error.message } : { message: error instanceof Error ? error.message : String(error) }
+const KINDS: readonly FailureKind[] = ["auth", "rate_limited", "server", "network", "bad_response"]
+
+export const failureOf = (error: unknown): Failure => {
+  const candidate = error as { name?: unknown; kind?: unknown; message?: unknown } | null | undefined
+  const message = typeof candidate?.message === "string" ? candidate.message : String(error)
+  return candidate?.name === "ZaiError" && KINDS.includes(candidate.kind as FailureKind) ? { kind: candidate.kind as FailureKind, message } : { message }
+}
 
 export const errorOf = (failure: Failure): Error => (failure.kind === undefined ? new Error(failure.message) : new ZaiError(failure.kind, failure.message))
 

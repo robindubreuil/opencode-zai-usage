@@ -32,7 +32,7 @@ import {
   type Waiting,
 } from "../src/retry"
 import { QuotaStore } from "../src/store"
-import { ZaiError, fetchModelUsage, fetchQuotaSnapshot, fetchToolUsage, type Platform, type QuotaSnapshot } from "../src/zai"
+import { ZaiError, failureOf, fetchModelUsage, fetchQuotaSnapshot, fetchToolUsage, type Platform, type QuotaSnapshot } from "../src/zai"
 import { mock } from "node:test"
 
 // ---------------------------------------------------------------------------
@@ -355,6 +355,16 @@ check("… and drops out once the offer has ended", !renderPlain(burnt, { now: F
     })
     .then(() => "", (error: Error) => error.message)
   check("other errors keep their message", plain === "fetch failed")
+  // The fetch was another location's: its module copy throws a `ZaiError` class of its own, which `instanceof` here does not know.
+  const module = "../src/zai"
+  const foreign: typeof import("../src/zai") = await import(`${module}?another-location`)
+  const relayed = await QuotaStore.open({ ...account, token: "sk-west" })
+    .get(0, async () => {
+      throw new foreign.ZaiError("auth", "Z.ai rejected the credentials (HTTP 401).", 401)
+    })
+    .then(() => "ok", (error: unknown) => error)
+  check("a failure thrown by another location's copy keeps its kind", relayed instanceof ZaiError && relayed.kind === "auth" && relayed.message.includes("401"))
+  check("… while an error that only looks like one keeps its message and nothing more", failureOf({ name: "ZaiError", kind: "mystery", message: "odd" }).kind === undefined)
   mock.timers.reset()
 }
 
