@@ -23,6 +23,8 @@ const DIALOG_MAX_AGE_MS = 15_000
  * by truncating from the front. The badge steps down to fit the rest.
  */
 const DIRECTORY_MIN_COLS = 14
+/** How often the badge is read again in case the host moved it; see `cell` below. */
+const WATCHDOG_MS = 250
 
 /**
  * Right after startup the server is still booting: TUI RPC calls are
@@ -109,6 +111,13 @@ export default Plugin.define({
      * every resize; the badge reports where it landed, and what the host keeps
      * to its right is whatever the row does not give it. Undefined until both
      * are known, and the badge then shows in full.
+     *
+     * A resize is not the only way the cell changes: the host adds and drops
+     * siblings to the right of the badge (the IDE selection label, its own
+     * counters), which moves the badge without resizing it, and nothing
+     * reports that. So the badge box is the probe and it stays mounted even
+     * when its text is empty for lack of room; a watchdog reads it again,
+     * which is what brings a hidden badge back.
      */
     const [cell, setCell] = createSignal<number | undefined>(undefined)
     let row: number | undefined
@@ -127,6 +136,12 @@ export default Plugin.define({
         rightOfBadge = rowBox.width - (this.x - rowBox.x) - this.width
       }
       measure()
+    }
+    // The badge box of the moment; the host replaces it whenever the slot
+    // goes empty and comes back, so it is looked up through `ref`.
+    let badge: Renderable | undefined
+    const capture = (node: Renderable) => {
+      badge = node
     }
     let due: NodeJS.Timeout | undefined
     /** The instant a countdown to `resetAt` next changes: its minute marks are set by the reset, not by the wall clock. */
@@ -254,16 +269,27 @@ export default Plugin.define({
     }
     void follow()
 
+    /**
+     * Whether the boxes below are in the tree. They mount with the first
+     * numbers and stay mounted from then on, empty when there are none
+     * (Z.ai logged out meanwhile): the host's slot is trusted to insert them
+     * once, never to bring them back after it has gone empty.
+     */
+    let mounted = false
     const removeSlot = context.ui.slot({
       append: "prompt.footer.status",
       render: () => {
         void tick()
         const current = snapshot()
+        // No numbers and nothing shown yet: no badge and no probe, and the directory keeps the whole row.
+        if (!current && !mounted) return null
+        mounted = true
         const held = waiting()
         const width = cell()
-        const text = current && badgeText(current, Date.now(), held, { maxWidth: width === undefined ? undefined : width - DIRECTORY_MIN_COLS })
-        if (!current || !text) return <box position="absolute" left={0} right={0} height={0} onSizeChange={senseRow} />
-        const level = badgeLevel(current, held)
+        // Short on room, the text steps down, to empty at the worst; the box
+        // stays mounted either way, as the probe that brings it back.
+        const text = (current && badgeText(current, Date.now(), held, { maxWidth: width === undefined ? undefined : width - DIRECTORY_MIN_COLS })) ?? ""
+        const level = current ? badgeLevel(current, held) : "normal"
         const fg =
           level === "error"
             ? theme.text.feedback.error.base
@@ -273,7 +299,7 @@ export default Plugin.define({
         return (
           <>
             <box position="absolute" left={0} right={0} height={0} onSizeChange={senseRow} />
-            <box style={{ flexShrink: 0 }} onSizeChange={senseBadge}>
+            <box style={{ flexShrink: 0 }} onSizeChange={senseBadge} ref={capture}>
               <text fg={fg} wrapMode="none">
                 {text}
               </text>
@@ -282,6 +308,12 @@ export default Plugin.define({
         )
       },
     })
+    // Re-read the probe this often; a frame laid out since the last look is
+    // all it takes for a moved badge to be measured at its new place. Nothing
+    // re-renders unless the cell actually changed.
+    const watchdog = setInterval(() => {
+      if (badge && !badge.isDestroyed) senseBadge.call(badge)
+    }, WATCHDOG_MS)
 
     context.keymap.layer(() => ({
       mode: "global",
@@ -311,6 +343,7 @@ export default Plugin.define({
     }))
 
     return () => {
+      clearInterval(watchdog)
       clearTimeout(due)
       stream.abort()
       removeSlot()
