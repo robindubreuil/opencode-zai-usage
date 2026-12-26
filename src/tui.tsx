@@ -22,13 +22,31 @@ const DIALOG_MAX_AGE_MS = 15_000
  * which loads lazily on that very request. Until its plugins are registered
  * (~1.4 s observed on a cold start) the call fails with `rpc.unavailable`; the
  * very first request can instead be answered with HTTP 503 `service_starting`.
- * Both are worth retrying; everything else is a real answer.
+ * Both are worth retrying, as is a server that is down or restarting (the
+ * client reports that as a `Transport` failure); everything else is a real answer.
  */
 const RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000]
-/** Pause before re-subscribing to the event stream after it drops. */
+/** Pause before listening again once the event stream drops; also between sync attempts while the server is still booting. */
 const RECONNECT_DELAY_MS = 2_000
+/** How long a sync keeps up that fast pace for a server that is still unreachable. */
+const BOOT_BUDGET_MS = 30_000
+/** Past the budget the server is down or its plugin is not coming up: one look this often, until it answers. */
+const IDLE_POLL_MS = 10_000
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+/** Resolves after `ms`, or as soon as `signal` aborts, so teardown never waits on a timer. */
+const pause = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    const stop = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", stop)
+      resolve()
+    }, ms)
+    if (signal.aborted) stop()
+    else signal.addEventListener("abort", stop, { once: true })
+  })
 
 /** RPC failures arrive as plain `{ type, message, data? }` objects; transport failures as `Error`s. */
 const failureType = (error: unknown): string | undefined => {
@@ -36,14 +54,23 @@ const failureType = (error: unknown): string | undefined => {
   return typeof type === "string" ? type : undefined
 }
 
-/** Undeclared HTTP statuses surface as `ClientError`s with the status under `cause`. */
-const httpStatus = (error: unknown): number | undefined => {
-  const candidate = error as { name?: unknown; reason?: unknown; cause?: { status?: unknown } } | null | undefined
-  if (candidate?.name !== "ClientError" || candidate.reason !== "UnexpectedStatus") return undefined
-  return typeof candidate.cause?.status === "number" ? candidate.cause.status : undefined
+/** The host's typed client reports its own failures as `ClientError`s; `reason` names the kind. */
+const clientReason = (error: unknown): string | undefined => {
+  const candidate = error as { name?: unknown; reason?: unknown } | null | undefined
+  return candidate?.name === "ClientError" && typeof candidate.reason === "string" ? candidate.reason : undefined
 }
 
-const booting = (error: unknown): boolean => failureType(error) === "rpc.unavailable" || httpStatus(error) === 503
+/** Undeclared HTTP statuses surface as `ClientError`s with the status under `cause`. */
+const httpStatus = (error: unknown): number | undefined => {
+  const candidate = error as { cause?: { status?: unknown } } | null | undefined
+  return clientReason(error) === "UnexpectedStatus" && typeof candidate?.cause?.status === "number"
+    ? candidate.cause.status
+    : undefined
+}
+
+/** The server is still booting or cannot be reached at all: worth retrying. Everything else is a real answer. */
+const unreachable = (error: unknown): boolean =>
+  failureType(error) === "rpc.unavailable" || httpStatus(error) === 503 || clientReason(error) === "Transport"
 
 const describe = (error: unknown): string => {
   const candidate = error as { data?: { message?: string }; message?: string }
@@ -55,6 +82,9 @@ export default Plugin.define({
   async setup(context) {
     const zai = context.client.rpc(ZaiUsageRpc)
     const theme = context.theme
+    // Aborted when the plugin is torn down; every request and wait below ends with it.
+    const stream = new AbortController()
+    const untilDisposed = { signal: stream.signal }
 
     const [snapshot, setSnapshot] = createSignal<UsageSnapshot | undefined>(undefined)
     // Sessions the server put on hold until a quota reset; the badge shows when they resume.
@@ -70,55 +100,102 @@ export default Plugin.define({
       })
     }, 60_000)
 
-    const get = async (maxAgeMs: number): Promise<UsageSnapshot> => {
-      for (let attempt = 0; ; attempt++) {
+    /** One RPC call through the retry ladder above; any other failure propagates at once. */
+    async function attempt<T>(run: () => Promise<T>, retries = RETRY_DELAYS_MS.length): Promise<T> {
+      for (let rung = 0; ; rung++) {
         try {
-          return (await zai.get({ maxAgeMs })) as unknown as UsageSnapshot
+          return await run()
         } catch (error) {
-          const delay = RETRY_DELAYS_MS[attempt]
-          if (delay === undefined || !booting(error)) throw error
-          await sleep(delay)
+          if (rung >= retries || !unreachable(error) || stream.signal.aborted) throw error
+          await pause(RETRY_DELAYS_MS[rung], stream.signal)
         }
       }
     }
+    const get = (maxAgeMs: number, retries?: number): Promise<UsageSnapshot> =>
+      attempt(async () => (await zai.get({ maxAgeMs }, untilDisposed)) as unknown as UsageSnapshot, retries)
 
-    const pull = async (maxAgeMs: number) => {
+    // When the server was first found unreachable; cleared as soon as it answers again.
+    let outage: number | undefined
+    /** A failed pull is an answer unless the server is unreachable, which starts the outage clock. */
+    const settle = (error: unknown): boolean => {
+      if (!unreachable(error)) return true
+      outage ??= Date.now()
+      return false
+    }
+
+    /** Refresh the badge; resolves false only when the server stayed unreachable. */
+    const pull = async (maxAgeMs: number, retries?: number): Promise<boolean> => {
       try {
-        setSnapshot(await get(maxAgeMs))
+        setSnapshot(await get(maxAgeMs, retries))
+        return true
       } catch (error) {
         // Keep the last known badge through transient failures; hide it only when Z.ai is not configured.
         if (failureType(error) === "no_credentials") setSnapshot(undefined)
+        return settle(error)
       }
     }
-    const pullWaiting = async () => {
+    const pullWaiting = async (retries?: number): Promise<boolean> => {
       try {
-        setWaiting(((await zai.waiting({})) as unknown as WaitingList).waiting)
-      } catch {
-        // The next event or reconnect restores the list.
+        setWaiting(
+          (await attempt(async () => (await zai.waiting({}, untilDisposed)) as unknown as WaitingList, retries)).waiting,
+        )
+        return true
+      } catch (error) {
+        return settle(error)
       }
     }
-    void pull(BADGE_MAX_AGE_MS)
-    void pullWaiting()
 
-    // The server refreshes after each session goes idle and pushes updates.
-    // The client's `events.on` gives up after the first failure, so drive the
-    // stream ourselves: whenever it drops (boot race, server restart), wait,
-    // re-pull, and subscribe again.
-    const stream = new AbortController()
-    const follow = async (event: "refreshed" | "waiting", apply: (data: unknown) => void, repull: () => void) => {
+    /**
+     * Bring the badge and the waiting list up to date. For one boot budget,
+     * counted from the first unreachable answer, every round runs the full
+     * ladder and starts again RECONNECT_DELAY_MS later; past that the server is
+     * down or its plugin is not coming up, so it gets a single probe every
+     * IDLE_POLL_MS instead, for as long as it takes. Resolves false only once
+     * the plugin is torn down.
+     */
+    const sync = async (): Promise<boolean> => {
       for (;;) {
-        try {
-          for await (const update of zai.events.subscribe(event, { signal: stream.signal })) apply(update.data)
-        } catch {
-          // Dropped while the server was unavailable.
+        if (stream.signal.aborted) return false
+        const booting = outage === undefined || Date.now() - outage < BOOT_BUDGET_MS
+        const retries = booting ? undefined : 0
+        if ((await Promise.all([pullWaiting(retries), pull(BADGE_MAX_AGE_MS, retries)])).every(Boolean)) {
+          outage = undefined
+          return true
         }
-        if (stream.signal.aborted) return
-        await sleep(RECONNECT_DELAY_MS)
-        repull()
+        await pause(booting ? RECONNECT_DELAY_MS : IDLE_POLL_MS, stream.signal)
       }
     }
-    void follow("refreshed", (data) => setSnapshot(data as unknown as UsageSnapshot), () => void pull(BADGE_MAX_AGE_MS))
-    void follow("waiting", (data) => setWaiting((data as unknown as WaitingList).waiting), () => void pullWaiting())
+
+    /** Deliver one event type until the stream drops or the signal aborts; never rejects. */
+    const listen = async (event: "refreshed" | "waiting", signal: AbortSignal) => {
+      try {
+        for await (const update of await zai.events.subscribe(event, { signal })) {
+          if (event === "refreshed") setSnapshot(update.data as unknown as UsageSnapshot)
+          else setWaiting((update.data as unknown as WaitingList).waiting)
+        }
+      } catch {
+        // Dropped while the server was unavailable.
+      }
+    }
+
+    // The server refreshes after each session goes idle and pushes updates. The
+    // client's `events.on` gives up after the first failure, so drive the stream
+    // ourselves: listen until it drops (boot race, server restart), then start
+    // over. Listeners are registered before the pulls so that an event raised in
+    // between is delivered rather than missed.
+    const follow = async () => {
+      for (;;) {
+        if (stream.signal.aborted) return
+        const round = new AbortController()
+        const signal = AbortSignal.any([stream.signal, round.signal])
+        const dropped = Promise.race([listen("refreshed", signal), listen("waiting", signal)])
+        if (!(await sync())) return
+        await dropped
+        round.abort()
+        await pause(RECONNECT_DELAY_MS, stream.signal)
+      }
+    }
+    void follow()
 
     const removeSlot = context.ui.slot({
       append: "prompt.footer.status",
