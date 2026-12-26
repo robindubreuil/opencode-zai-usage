@@ -16,6 +16,12 @@ import { peakStatus } from "./pricing"
 
 const BADGE_MAX_AGE_MS = 60_000
 const DIALOG_MAX_AGE_MS = 15_000
+/**
+ * Below this many columns the badge leaves out its `peak` tag. On the host's
+ * status row (2.6.7) the directory gets `columns - 79` while the tag is shown
+ * and `columns - 73` without it, so at 80 columns the tag would leave it none.
+ */
+const PEAK_MIN_COLS = 90
 
 /**
  * Right after startup the server is still booting: TUI RPC calls are
@@ -93,6 +99,10 @@ export default Plugin.define({
     // Countdowns, peak hours and wake times pass on their own schedule: one
     // timer, re-armed for whichever comes next, re-renders the badge right then.
     const [tick, setTick] = createSignal(0)
+    // The terminal is resized without notice; the badge follows its width.
+    const [columns, setColumns] = createSignal(process.stdout.columns ?? Number.POSITIVE_INFINITY)
+    const resized = () => setColumns(process.stdout.columns ?? Number.POSITIVE_INFINITY)
+    process.stdout.on("resize", resized)
     let due: NodeJS.Timeout | undefined
     /** The instant a countdown to `resetAt` next changes: its minute marks are set by the reset, not by the wall clock. */
     const nextFlip = (resetAt: number | undefined, now: number): number | undefined =>
@@ -225,7 +235,7 @@ export default Plugin.define({
         void tick()
         const current = snapshot()
         const held = waiting()
-        const text = current && badgeText(current, Date.now(), held)
+        const text = current && badgeText(current, Date.now(), held, { narrow: columns() < PEAK_MIN_COLS })
         if (!current || !text) return null
         const level = badgeLevel(current, held)
         const fg =
@@ -272,6 +282,7 @@ export default Plugin.define({
     }))
 
     return () => {
+      process.stdout.off("resize", resized)
       clearTimeout(due)
       stream.abort()
       removeSlot()

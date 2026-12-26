@@ -327,13 +327,25 @@ function liveWaiting(waiting: readonly Waiting[], now: number): Waiting[] {
   return waiting.filter((entry) => entry.at > now).sort((a, b) => a.at - b.at)
 }
 
+/** Options for {@link badgeText}. */
+export interface BadgeOptions {
+  /** A narrow terminal: the `peak` tag is left out, as it would cost the status row its directory. */
+  narrow?: boolean
+}
+
 /**
  * Compact badge for the footer's status slot, which is some 38 columns wide.
- * At rest the 5-hour window, then the weekly one: `ZAI 21% · 2h 41m · wk 1% · 5d 3h`.
+ * At rest the 5-hour window, then the weekly one: `ZAI 21% · 2h 41m · wk 1% · 5d 3h`,
+ * plus ` · peak` during peak hours unless the terminal is narrow.
  * While sessions wait, when they resume takes the countdowns' place — it is
  * the reset that matters now: `ZAI 21% · wk 1% · resume 19:39`.
  */
-export function badgeText(payload: UsagePayload, now: number = Date.now(), waiting: readonly Waiting[] = []): string | undefined {
+export function badgeText(
+  payload: UsagePayload,
+  now: number = Date.now(),
+  waiting: readonly Waiting[] = [],
+  options: BadgeOptions = {},
+): string | undefined {
   const fiveHour = payload.fiveHour
   const weekly = payload.weekly
   if (!fiveHour && !weekly) return undefined
@@ -343,7 +355,7 @@ export function badgeText(payload: UsagePayload, now: number = Date.now(), waiti
   return `ZAI ${[
     fiveHour && windowText(fiveHour, now, withReset),
     weekly && `wk ${windowText(weekly, now, withReset)}`,
-    peakStatus(now).peak && "peak",
+    !options.narrow && peakStatus(now).peak && "peak",
     resume,
   ]
     .filter(Boolean)

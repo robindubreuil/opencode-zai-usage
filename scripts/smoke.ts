@@ -235,6 +235,9 @@ const held: Waiting[] = [
 const badge = badgeText(burnt, NOW, held)!
 check("badge shows the soonest resume time and counts the rest", badge.endsWith(` · resume ${clock(RESET_5H + RESET_GRACE_MS, NOW)} ×2`), badge)
 check("a stale hold leaves the badge", badgeText(burnt, NOW, [{ ...held[0], at: NOW - 1 }]) === badgeText(burnt, NOW))
+// A weekday at 15:00 in Singapore: peak hours on the global plan.
+const inPeak = badgeText(burnt, Date.UTC(2026, 11, 16, 7), [])!
+check("peak hours are tagged, unless the terminal is narrow", inPeak.endsWith(" · peak") && badgeText(burnt, Date.UTC(2026, 11, 16, 7), [], { narrow: true }) === inPeak.slice(0, -" · peak".length))
 check("a hold warns rather than alarms", badgeLevel(burnt, [{ ...held[0], at: Date.now() + HOUR }]) === "warning" && badgeLevel(burnt) === "error")
 
 const report = renderMarkdown(burnt, { now: NOW })
