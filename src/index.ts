@@ -2,9 +2,10 @@
  * Server plugin: `zai_usage` tool, `zai-usage` RPC, and the quota retry policy.
  *
  * Credentials come from OpenCode's integration layer — never from the
- * filesystem. One quota fetch is shared by every consumer (tool calls, badge,
- * dialog, retry decisions) behind a TTL cache, deduplicated in flight, and
- * refreshed whenever a session goes idle.
+ * filesystem. Every location (project directory) loaded into the server
+ * process shares one quota cache per account (`store.ts`): one fetch serves
+ * the tool, the badge, the dialog and the retry decisions, deduplicated in
+ * flight, and refreshed whenever a session reports usage or finishes a run.
  *
  * A session that hits a Z.ai quota limit is held until the window resets
  * instead of failing its step — `retry.ts` decides for how long — so it
@@ -15,15 +16,9 @@
 import { Plugin } from "@opencode/plugin"
 import { ZaiUsageRpc, type UsageSnapshot } from "./rpc"
 import { clock, countdown, isExhausted, renderMarkdown } from "./render"
-import { RESET_GRACE_MS, RetryPolicy, classify, type Decision, type QuotaWindow, type Waiting } from "./retry"
-import {
-  CredentialsError,
-  ZaiError,
-  fetchModelUsage,
-  fetchQuotaSnapshot,
-  fetchToolUsage,
-  type Platform,
-} from "./zai"
+import { RESET_GRACE_MS, RetryPolicy, classify, holdOf, type Decision, type QuotaWindow, type Waiting } from "./retry"
+import { QuotaStore } from "./store"
+import { CredentialsError, ZaiError, fetchModelUsage, fetchQuotaSnapshot, fetchToolUsage, type Platform } from "./zai"
 
 /** Z.ai integrations in OpenCode, most specific first. */
 const INTEGRATION_IDS = ["zai-coding-plan", "zai", "zhipuai-coding-plan", "zhipuai"] as const
@@ -41,6 +36,10 @@ const TOOL_MAX_AGE_MS = 10_000
 const REFRESH_MIN_AGE_MS = 30_000
 /** Guaranteed refresh floor covering usage that never fires local events. */
 const DRIFT_INTERVAL_MS = 5 * 60_000
+/** The drift tick fetches only once the cache is nearly as old as the interval: a fetch another location started counts, so staggered ticks still cost one per interval. */
+const DRIFT_MIN_AGE_MS = DRIFT_INTERVAL_MS - 30_000
+/** A reset poll is satisfied by a fetch that just landed: every location polls the same reset at once, around one fetch. */
+const RESET_POLL_MIN_AGE_MS = 1_000
 /** A `wait: true` call re-checks the quota this often … */
 const WAIT_SLICE_MS = 60_000
 /** … and never waits for a reset further away than this. */
@@ -97,38 +96,25 @@ export default Plugin.define({
       return token ? { token, platform: envPlatform } : undefined
     }
 
-    const policy = new RetryPolicy()
+    const policy = new RetryPolicy(ctx.options?.deferPeak === true ? { deferPeak: true } : {})
+
+    // --- process-wide quota cache ---------------------------------------------
+    //
+    // The cache holds the account's snapshot, in-flight fetch and clock skew
+    // for every location in this process. Timers and clients stay here: a
+    // trigger of this instance fetches into the cache when it is stale, and
+    // whatever is newer than this instance's clients last heard goes to them.
+
+    /** The cache of the current account, opened on first use. */
+    let current: QuotaStore | undefined
+    /** What this instance's clients last heard, by `fetchedAt`. */
+    let announced: number | undefined
     /** The provider's clock minus the local one, as last measured on a quota response. */
-    let skewMs = 0
+    const skewMs = () => current?.skewMs ?? 0
     /** Now in the provider's clock — the clock its reset stamps are in. */
-    const providerNow = () => Date.now() + skewMs
-
-    let cache: { snapshot: UsageSnapshot; at: number } | undefined
-    let inflight: Promise<UsageSnapshot> | undefined
-
-    const fetchSnapshot = async (): Promise<UsageSnapshot> => {
-      const credentials = await resolveCredentials()
-      if (!credentials) throw new CredentialsError()
-      const quota = await fetchQuotaSnapshot(credentials.token, credentials.platform, undefined, (skew) => {
-        skewMs = skew
-      })
-      const snapshot: UsageSnapshot = { ...quota, platform: credentials.platform, fetchedAt: Date.now() }
-      cache = { snapshot, at: Date.now() }
-      await registration.events.emit("refreshed", snapshot)
-      return snapshot
-    }
-
-    /** One fetch at a time; concurrent callers share it. The clear-up hangs off the shared promise itself so a late joiner can never drop a newer fetch. */
-    const refresh = (): Promise<UsageSnapshot> => {
-      inflight ??= fetchSnapshot().finally(() => {
-        inflight = undefined
-      })
-      return inflight
-    }
-
-    const refreshIfStale = (minAgeMs: number) => {
-      if (!cache || Date.now() - cache.at > minAgeMs) void refresh().catch(() => {})
-    }
+    const providerNow = () => Date.now() + skewMs()
+    /** A provider-clock stamp in the local clock. */
+    const localTime = (stamp: number) => stamp - skewMs()
 
     // --- sessions on hold ----------------------------------------------------
     //
@@ -155,21 +141,54 @@ export default Plugin.define({
       if (entry.resetAt !== undefined) scheduleResetPoll(entry.resetAt)
     }
 
-    // One refresh just after each reset, so the badge shows the new window even
-    // when no local session asks again.
+    /** Resets to poll, by whole second. */
     const resetTimers = new Map<number, NodeJS.Timeout>()
+    /** One refresh just after each reset, so the badge shows the new window even when no session asks again. */
     const scheduleResetPoll = (resetAt: number) => {
       const stamp = Math.floor(resetAt / SECOND)
       if (resetTimers.has(stamp)) return
-      const delay = Math.max(0, resetAt + RESET_GRACE_MS - skewMs - Date.now())
       resetTimers.set(
         stamp,
-        setTimeout(() => {
-          resetTimers.delete(stamp)
-          refreshIfStale(0)
-        }, delay),
+        setTimeout(
+          () => {
+            resetTimers.delete(stamp)
+            refreshIfStale(RESET_POLL_MIN_AGE_MS)
+          },
+          Math.max(0, localTime(resetAt) + RESET_GRACE_MS - Date.now()),
+        ),
       )
     }
+
+    /** Tells this instance's clients, once per snapshot. */
+    const announce = (snapshot: UsageSnapshot) => {
+      if (snapshot.fetchedAt === announced) return
+      announced = snapshot.fetchedAt
+      void registration.events.emit("refreshed", snapshot).catch(() => {})
+    }
+
+    /** The current account's snapshot, fetching when the cache is older than `minAgeMs`. */
+    const sync = async (minAgeMs: number): Promise<UsageSnapshot> => {
+      const credentials = await resolveCredentials()
+      if (!credentials) throw new CredentialsError()
+      current = QuotaStore.open(credentials)
+      const snapshot = await current.get(minAgeMs, (onSkew) => fetchQuotaSnapshot(credentials.token, credentials.platform, undefined, onSkew))
+      announce(snapshot)
+      return snapshot
+    }
+
+    /** Fresh from the cache; anything older re-confirms the account and fetches. */
+    const get = async (maxAgeMs: number): Promise<UsageSnapshot> => current?.peek(maxAgeMs) ?? sync(maxAgeMs)
+    const refresh = (): Promise<UsageSnapshot> => sync(0)
+
+    /** Fetch when the cache is older than `minAgeMs`; a failure waits for the next trigger. A newer snapshot another location fetched is passed on without one. */
+    const refreshIfStale = (minAgeMs: number) => {
+      const cached = current?.peek(minAgeMs)
+      if (cached) announce(cached)
+      else void sync(minAgeMs).catch(() => {})
+    }
+
+    /** Keeps the numbers current however quiet this location is. */
+    const driftTimer = setInterval(() => refreshIfStale(DRIFT_MIN_AGE_MS), DRIFT_INTERVAL_MS)
 
     const registration = await ctx.rpc.register(ZaiUsageRpc, {
       get: async (input, context) => {
@@ -177,8 +196,7 @@ export default Plugin.define({
         const maxAgeMs =
           typeof raw.maxAgeMs === "number" && Number.isFinite(raw.maxAgeMs) && raw.maxAgeMs >= 0 ? raw.maxAgeMs : 60_000
         try {
-          if (cache && Date.now() - cache.at <= maxAgeMs) return cache.snapshot
-          return await refresh()
+          return await get(maxAgeMs)
         } catch (error) {
           const message = explain(error)
           if (error instanceof CredentialsError) return context.error("no_credentials", message, { message })
@@ -195,19 +213,18 @@ export default Plugin.define({
           const platform = providerPlatform.get(retry.model.providerID)
           if (!platform) return
           const plan = classify(retry.error)
-          const { decision, waiting: held } = policy.decide({
+          const { decision } = policy.decide({
             providerID: retry.model.providerID,
             sessionID: retry.sessionID,
             plan,
             attempt: retry.attempt,
             base: retry.decision,
             now: providerNow(),
-            snapshot: cache?.snapshot,
+            snapshot: current?.last,
             platform,
           })
           if (!usable(decision)) return
           retry.decision = decision
-          if (held && decision.retry) trackWaiting({ ...held, at: Date.now() + decision.delay })
           // The usage API is the fallback reset time when an error names none: keep it current.
           if (plan.kind === "quota") refreshIfStale(0)
         } catch {
@@ -288,7 +305,7 @@ export default Plugin.define({
           resolve(outcome)
         }
         const stop = () => finish("stopped")
-        const guard = setTimeout(() => finish("reset"), Math.max(0, resetAt - skewMs - Date.now()))
+        const guard = setTimeout(() => finish("reset"), Math.max(0, localTime(resetAt) - Date.now()))
         if (signal.aborted) return stop()
         signal.addEventListener("abort", stop, { once: true })
         joined = true
@@ -307,7 +324,7 @@ export default Plugin.define({
       snapshot = await refresh().catch(() => snapshot)
 
       const label = window === "fiveHour" ? "5-hour" : "weekly"
-      const reset = clock(resetAt - skewMs)
+      const reset = clock(localTime(resetAt))
       const spent = countdown(Date.now() - started)
       if (outcome === "recovered") return renderMarkdown(snapshot, { headline: `The ${label} window is no longer exhausted (checked after ${spent}).` })
       if (outcome === "stopped") {
@@ -344,7 +361,8 @@ export default Plugin.define({
 
           let snapshot: UsageSnapshot
           try {
-            snapshot = wait || !cache || Date.now() - cache.at > TOOL_MAX_AGE_MS ? await refresh() : cache.snapshot
+            // A wait starts from fresh numbers whatever the cache says.
+            snapshot = await get(wait ? 0 : TOOL_MAX_AGE_MS)
           } catch (error) {
             throw new Error(explain(error))
           }
@@ -385,34 +403,48 @@ export default Plugin.define({
     //
     // `session.usage.updated` fires on every model call of every session —
     // including parallel ones — so refreshes track live consumption mid-run.
-    // `session.idle` covers anything that slips through, and ends a hold.
-    // Both share the same age gate and in-flight dedup, capping fetches at one
-    // per REFRESH_MIN_AGE_MS. The drift interval guarantees convergence for
-    // usage that happens outside this instance (another machine or tool on the
-    // same plan).
+    // The end of an execution (succeeded, failed or interrupted) covers what
+    // slips through, as `session.idle` still does on hosts that publish it.
+    // All share the same age gate and the cache's in-flight dedup, capping
+    // fetches at one per REFRESH_MIN_AGE_MS for the whole process. The drift
+    // interval guarantees convergence for usage that happens elsewhere
+    // (another machine or tool on the same plan).
+    //
+    // A hold ends when its session is back — usage recorded again — or when
+    // its execution ends without resuming. Current hosts publish no
+    // `session.idle` (verified on 2.6.7), so without these a hold would only
+    // leave the list when its linger ran out, ten minutes after the wake.
+    //
+    // The events reach every location's instance, whichever location the
+    // session lives in: a hold decided by another location's hook is listed
+    // here too, from `session.retry.scheduled`.
 
     // The host honors `types` by registering a typed subscription on its event bus (verified
     // against the v2.4.3 bundle), so the loop only wakes for these — plus the stream's own
     // `server.connected`, when a refetch after a reconnect is welcome.
+    const EXECUTION_END = ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] as const
     const controller = new AbortController()
     void (async () => {
       for await (const event of ctx.event.subscribe({
-        types: ["session.usage.updated", "session.idle", "session.retry.scheduled"],
+        types: ["session.usage.updated", "session.idle", "session.retry.scheduled", ...EXECUTION_END],
         signal: controller.signal,
       })) {
-        if (event.type === "session.idle") forgetWaiting(event.data.sessionID)
-        else if (event.type === "session.retry.scheduled") {
+        const { sessionID } = event.data
+        if (event.type === "session.retry.scheduled") {
           // The host's final instant rules. A session retried for other reasons is not ours to list.
-          const held = waiting.get(event.data.sessionID)
-          if (held) trackWaiting({ ...held, at: event.data.at })
-        } else refreshIfStale(REFRESH_MIN_AGE_MS)
+          const held = holdOf(sessionID, event.data.error, event.data.at, current?.last, providerNow())
+          if (held) trackWaiting(held)
+        } else if (event.type !== "session.usage.updated" || waiting.has(sessionID)) {
+          forgetWaiting(sessionID)
+        }
+        refreshIfStale(REFRESH_MIN_AGE_MS)
       }
     })()
 
-    const driftTimer = setInterval(() => refreshIfStale(REFRESH_MIN_AGE_MS), DRIFT_INTERVAL_MS)
-
-    // Prime the badge. Missing credentials are the normal "Z.ai not set up" case, so they stay quiet.
-    void refresh().catch((error) => {
+    // Prime the badge — from the process-wide cache when a sibling location
+    // fetched recently, so N locations booting cost one fetch. Missing
+    // credentials are the normal "Z.ai not set up" case, so they stay quiet.
+    void sync(REFRESH_MIN_AGE_MS).catch((error) => {
       if (!(error instanceof CredentialsError)) console.error(`[zai-usage] initial fetch failed: ${explain(error)}`)
     })
 

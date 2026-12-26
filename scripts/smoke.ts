@@ -13,6 +13,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { FLASH_PROMO } from "../src/pricing"
 import { badgeLevel, badgeText, clock, renderMarkdown, renderPlain } from "../src/render"
+import type { UsageSnapshot } from "../src/rpc"
 import {
   DUE_RETRY_MS,
   MAX_DUE_RETRIES,
@@ -24,12 +25,15 @@ import {
   TAIL_MAX_MS,
   WAKE_SPREAD_MS,
   classify,
+  holdOf,
   parseReset,
   type DecideInput,
   type Plan,
   type Waiting,
 } from "../src/retry"
-import { fetchModelUsage, fetchQuotaSnapshot, fetchToolUsage, type Platform } from "../src/zai"
+import { QuotaStore } from "../src/store"
+import { ZaiError, fetchModelUsage, fetchQuotaSnapshot, fetchToolUsage, type Platform, type QuotaSnapshot } from "../src/zai"
+import { mock } from "node:test"
 
 // ---------------------------------------------------------------------------
 // Pure checks
@@ -200,6 +204,21 @@ check("malformed body on a 5xx is transient", same(classify({ status: 502, respo
 }
 check("MAX_WAITS_PER_SESSION is 3", MAX_WAITS_PER_SESSION === 3)
 
+{
+  // The retry hook runs in the session's own location; every other one lists the hold from the host's event.
+  const at = NOW + MINUTE
+  const unstamped = { type: "provider.quota", status: 429 }
+  check(
+    "a scheduled quota retry is a hold, wherever the session lives",
+    same(holdOf("ses_x", { ...unstamped, message: "Resets at 2026-11-29 09:03:03+08:00" }, at, undefined, NOW), { sessionID: "ses_x", window: "fiveHour", resetAt: RESET_5H, at }),
+  )
+  check("… at the host's instant, whatever the policy proposed", holdOf("ses_x", unstamped, at, { fiveHour: { percentage: 100, resetAt: RESET_5H } }, NOW)?.at === at)
+  check("no stamp in the error → the usage API's reset", holdOf("ses_x", unstamped, at, { fiveHour: { percentage: 100, resetAt: RESET_5H } }, NOW)?.resetAt === RESET_5H)
+  check("… else none", same(holdOf("ses_x", unstamped, at, undefined, NOW), { sessionID: "ses_x", window: "fiveHour", at }))
+  check("a past stamp stays what the limiter named", holdOf("ses_x", { ...unstamped, message: "Resets at 2026-11-28 09:03:03+08:00" }, at, undefined, NOW)?.resetAt === Date.UTC(2026, 10, 28, 1, 3, 3))
+  check("other retries are not holds", holdOf("ses_x", { type: "provider.transport", message: "ECONNRESET" }, at, undefined, NOW) === undefined && holdOf("ses_x", { status: 429 }, at, undefined, NOW) === undefined)
+}
+
 // --- render: holds and waits ------------------------------------------------
 
 const burnt = {
@@ -246,6 +265,57 @@ check("the promo line names the offer's last day", offered.includes(`Promo · GL
 check("… and still fits the dialog", Math.max(...offered.split("\n").map((line) => line.length)) <= 49, offered)
 check("… in the report's pricing block too", renderMarkdown(burnt, { now: offering, pricing: true }).includes(`0.5× credits until ${lastOfferDay}`))
 check("… and drops out once the offer has ended", !renderPlain(burnt, { now: FLASH_PROMO.endsAt }).includes("Promo"))
+
+// --- store: one cache per account, shared by every location ------------------
+
+{
+  // Two locations of one server process boot at the same moment: the case the cache exists for.
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: NOW })
+  const quota: QuotaSnapshot = { plan: "pro", fiveHour: { percentage: 40, resetAt: RESET_5H }, weekly: { percentage: 12, resetAt: RESET_WEEKLY } }
+  let fetches = 0
+  /** Answers at once, with the provider clock 1.5 s ahead of ours. */
+  const load = async (onSkew: (skewMs: number) => void) => {
+    fetches++
+    onSkew(1_500)
+    return quota
+  }
+  const account = { token: "sk-smoke", platform: "global" as const }
+
+  const north = QuotaStore.open(account)
+  const south = QuotaStore.open(account)
+  check("same account, same process → one cache", north === south)
+  check("… while another account, or platform, gets its own", QuotaStore.open({ ...account, token: "sk-other" }) !== north && QuotaStore.open({ ...account, platform: "cn" }) !== north)
+
+  const [first, second] = await Promise.all([north.get(0, load), south.get(0, load)])
+  check("two locations booting fetch once", fetches === 1 && first === second && first.platform === "global" && first.fetchedAt === NOW)
+  check("the provider clock skew is measured once for all", north.skewMs === 1_500 && north.peek(0) === first && north.last === first)
+
+  check("a fresh cache serves without a fetch", (await north.get(30_000, load)) === first && fetches === 1)
+  mock.timers.tick(1)
+  check("… while a forced get fetches again", (await south.get(0, load)) !== first && fetches === 2)
+  check("… and lands for both", north.last === south.last && south.fresh(0))
+
+  // A failure crosses as plain data: whoever joined the fetch gets an error of its own module.
+  let flaky = 0
+  const failing = async () => {
+    if (++flaky === 1) throw new ZaiError("server", "502 Bad Gateway", 502)
+    return quota
+  }
+  const east = QuotaStore.open({ ...account, token: "sk-flaky" })
+  const failed = await east.get(0, failing).then(
+    () => "ok",
+    (error: unknown) => error,
+  )
+  check("a failed fetch surfaces as the caller's own error, hints intact", failed instanceof ZaiError && failed.kind === "server" && failed.message === "502 Bad Gateway" && !east.busy && east.last === undefined)
+  check("… and leaves nothing behind: the next get fetches again", (await east.get(0, failing)) !== undefined && flaky === 2)
+  const plain = await QuotaStore.open({ ...account, token: "sk-plain" })
+    .get(0, async () => {
+      throw new TypeError("fetch failed")
+    })
+    .then(() => "", (error: Error) => error.message)
+  check("other errors keep their message", plain === "fetch failed")
+  mock.timers.reset()
+}
 
 if (failed) {
   console.error(`${failed} check(s) failed`)

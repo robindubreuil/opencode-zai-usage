@@ -30,6 +30,17 @@ export class ZaiError extends Error {
   }
 }
 
+/** An error as plain data: a fetch shared across locations can fail in another location's module copy, whose `instanceof` knows no `ZaiError`. */
+export interface Failure {
+  readonly kind?: FailureKind
+  readonly message: string
+}
+
+export const failureOf = (error: unknown): Failure =>
+  error instanceof ZaiError ? { kind: error.kind, message: error.message } : { message: error instanceof Error ? error.message : String(error) }
+
+export const errorOf = (failure: Failure): Error => (failure.kind === undefined ? new Error(failure.message) : new ZaiError(failure.kind, failure.message))
+
 /** Raised when no Z.ai credentials are available. */
 export class CredentialsError extends Error {
   constructor() {

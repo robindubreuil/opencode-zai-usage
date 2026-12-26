@@ -227,6 +227,29 @@ export interface DecisionResult {
   readonly waiting?: Waiting
 }
 
+/** The reset a quota plan waits for. The error's own stamp rules. The usage API stands in only when the error names none: a stamp in the past means the limiter runs late, and the API may already describe the next window. */
+function resetOf(plan: QuotaPlan, snapshot: DecideInput["snapshot"], now: number): number | undefined {
+  const future = (at: number | undefined): number | undefined => (at !== undefined && at > now ? at : undefined)
+  return (
+    future(plan.resetAt) ??
+    future(plan.resetAt === undefined ? snapshot?.[plan.window]?.resetAt : undefined) ??
+    future(plan.retryAfterMs !== undefined && plan.retryAfterMs > 0 ? now + plan.retryAfterMs : undefined)
+  )
+}
+
+/**
+ * The hold a scheduled retry of `error` puts `sessionID` on, at the host's
+ * instant — absent unless it waits for a quota reset.
+ *
+ * The retry hook runs in the session's own location only, but its event
+ * reaches every location's plugin instance, so each lists the hold from it.
+ */
+export function holdOf(sessionID: string, error: ErrorLike, at: number, snapshot: DecideInput["snapshot"], now: number): Waiting | undefined {
+  const plan = classify(error)
+  if (plan.kind !== "quota") return undefined
+  return { sessionID, window: plan.window, resetAt: resetOf(plan, snapshot, now) ?? plan.resetAt, at }
+}
+
 export interface PolicyOptions {
   readonly random?: () => number
   /** Hold through peak hours (global plan only): credits cost half off-peak. */
@@ -268,13 +291,7 @@ export class RetryPolicy {
 
   private quota(plan: QuotaPlan, input: DecideInput, random: () => number): DecisionResult {
     const { sessionID, providerID, now } = input
-    const future = (at: number | undefined): number | undefined => (at !== undefined && at > now ? at : undefined)
-    // The error's own stamp rules. The usage API stands in only when the error names none:
-    // a stamp in the past means the limiter runs late, and the API may already describe the next window.
-    const resetAt =
-      future(plan.resetAt) ??
-      future(plan.resetAt === undefined ? input.snapshot?.[plan.window]?.resetAt : undefined) ??
-      future(plan.retryAfterMs !== undefined && plan.retryAfterMs > 0 ? now + plan.retryAfterMs : undefined)
+    const resetAt = resetOf(plan, input.snapshot, now)
     const stamp = plan.resetAt === undefined ? undefined : Math.floor(plan.resetAt / SECOND)
     const key = `${providerID}:${plan.window}:${stamp ?? "none"}`
     const hold = (at: number, resetAt: number | undefined): DecisionResult => ({
