@@ -1,12 +1,14 @@
 /**
  * RPC contract shared by the server plugin (`.`) and the TUI plugin (`./tui`).
  *
- * The server owns credentials, fetching, and caching. The TUI is a dumb
- * renderer: it calls `get` and subscribes to `refreshed`. The API key never
- * leaves the server plugin.
+ * The server owns credentials, fetching, caching, and the retry decisions that put
+ * sessions on hold. The TUI is a dumb renderer: it calls `get` and `waiting` and
+ * subscribes to `refreshed` and `waiting`. The API key never leaves the server
+ * plugin.
  */
 
 import { Rpc } from "@opencode/plugin/rpc"
+import type { Waiting } from "./retry"
 import type { McpUsage, Platform, WindowUsage } from "./zai"
 
 const windowSchema = {
@@ -61,6 +63,28 @@ const messageSchema = {
   additionalProperties: false,
 } as const
 
+const waitingListSchema = {
+  type: "object",
+  properties: {
+    waiting: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          window: { type: "string", enum: ["fiveHour", "weekly"] },
+          resetAt: { type: "number" },
+          at: { type: "number" },
+        },
+        required: ["sessionID", "window", "at"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["waiting"],
+  additionalProperties: false,
+} as const
+
 export interface UsageSnapshot {
   /** Index signature keeps this assignable to the RPC's JSON record types. */
   readonly [key: string]: unknown
@@ -70,6 +94,11 @@ export interface UsageSnapshot {
   readonly fiveHour?: WindowUsage
   readonly weekly?: WindowUsage
   readonly mcp?: McpUsage
+}
+
+/** Sessions on hold until a quota reset, soonest first. `at` is in the local clock. */
+export interface WaitingList {
+  readonly waiting: readonly Waiting[]
 }
 
 export const ZaiUsageRpc = Rpc.define({
@@ -88,9 +117,16 @@ export const ZaiUsageRpc = Rpc.define({
         unavailable: messageSchema,
       },
     },
+    /** Sessions the server put on hold until a quota reset, soonest first. */
+    waiting: {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: waitingListSchema,
+    },
   },
   events: {
     /** Emitted after every successful fetch so clients can update live displays. */
     refreshed: { schema: snapshotSchema },
+    /** Emitted whenever the list of sessions on hold changes. */
+    waiting: { schema: waitingListSchema },
   },
 })

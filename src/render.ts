@@ -12,6 +12,7 @@
  */
 
 import type { ModelUsage, QuotaSnapshot, ToolUsage, WindowUsage } from "./zai"
+import type { Waiting } from "./retry"
 import { FLASH_PROMO, MCP_CREDIT_PER_CALL, MODEL_MULTIPLIERS, MODEL_NAMES, OFF_PEAK_RATE, PLAN_CREDITS, canonicalModel, peakStatus } from "./pricing"
 
 export interface UsagePayload extends QuotaSnapshot {
@@ -25,13 +26,22 @@ export interface MarkdownOptions {
   readonly selectedModelID?: string
   /** Include the reference pricing block (detail mode). */
   readonly pricing?: boolean
+  /** Leads the report — the outcome of a `wait: true` call. */
+  readonly headline?: string
   readonly now?: number
 }
 
 export interface PlainOptions {
   readonly selectedModelID?: string
+  /** Sessions on hold until a quota reset. */
+  readonly waiting?: readonly Waiting[]
   readonly now?: number
 }
+
+/** A window counts as exhausted when the API reports it fully used. */
+const EXHAUSTED_PCT = 100
+
+export const isExhausted = (window: WindowUsage | undefined): boolean => (window?.percentage ?? 0) >= EXHAUSTED_PCT
 
 const LABEL_5H = "5h credits"
 const LABEL_WEEKLY = "Weekly credits"
@@ -84,9 +94,13 @@ function resetCell(resetAt: number | undefined, now: number): string {
   return `${countdown(resetAt - now)} (${clock(resetAt, now)})`
 }
 
-/** The time-boxed Flash discount (`GLM-5.3-Flash · 0.5× credits until Dec 24`), or nothing once the offer has ended. */
+/**
+ * The time-boxed Flash discount (`GLM-5.3-Flash · 0.5× credits until Jan 31`), or nothing once
+ * the offer has ended. The day comes from the cutoff itself, so the two cannot disagree.
+ */
 function promoLine(now: number): string | undefined {
-  return now < FLASH_PROMO.endsAt ? `GLM-5.3-Flash · ${FLASH_PROMO.rate}× credits until Dec 24` : undefined
+  if (now >= FLASH_PROMO.endsAt) return undefined
+  return `GLM-5.3-Flash · ${FLASH_PROMO.rate}× credits until ${monthDay(FLASH_PROMO.endsAt - 1)}`
 }
 
 function titleCase(value: string): string {
@@ -179,9 +193,20 @@ function pricingLines(selectedModelID: string | undefined, now: number, plain: b
 // Tool output (markdown)
 // ---------------------------------------------------------------------------
 
+/** One line, only while a window is exhausted: nothing else tells the model that waiting is an option. */
+function hintLine(payload: UsagePayload): string | undefined {
+  const windows: string[] = []
+  if (isExhausted(payload.fiveHour)) windows.push("5-hour")
+  if (isExhausted(payload.weekly)) windows.push("weekly")
+  if (windows.length === 0) return undefined
+  const label = windows.join(" and ")
+  return `${label.charAt(0).toUpperCase()}${label.slice(1)} window${windows.length > 1 ? "s" : ""} exhausted. Sessions on Z.ai resume by themselves at the reset; \`wait: true\` blocks until then.`
+}
+
 export function renderMarkdown(payload: UsagePayload, options: MarkdownOptions = {}): string {
   const now = options.now ?? Date.now()
   const lines: string[] = [header(payload), ""]
+  if (options.headline) lines.push(options.headline, "")
 
   const table = rowsOf(payload).map((row) => {
     const extra = row.extra ? ` · \`${row.extra}\`` : ""
@@ -212,6 +237,8 @@ export function renderMarkdown(payload: UsagePayload, options: MarkdownOptions =
   if (options.pricing && payload.platform !== "cn") {
     lines.push("", ...pricingLines(options.selectedModelID, now, false))
   }
+  const hint = options.headline ? undefined : hintLine(payload)
+  if (hint) lines.push("", hint)
   return lines.join("\n")
 }
 
@@ -238,6 +265,16 @@ function pricingPlain(selectedModelID: string | undefined, now: number): string[
   const legend = selectedKey !== undefined ? " · * = selected" : ""
   lines.push(`MCP tools · ${MCP_CREDIT_PER_CALL} credits/call${legend}`)
   return lines
+}
+
+/** `5h → 14:03 ×2`: one line per window and wake time, sessions counted. */
+function resumeLines(waiting: readonly Waiting[], now: number): string[] {
+  const counts = new Map<string, number>()
+  for (const entry of waiting) {
+    const line = `${entry.window === "fiveHour" ? "5h" : "weekly"} → ${clock(entry.at, now)}`
+    counts.set(line, (counts.get(line) ?? 0) + 1)
+  }
+  return [...counts].map(([line, count]) => (count > 1 ? `${line} ×${count}` : line))
 }
 
 export function renderPlain(payload: UsagePayload, options: PlainOptions = {}): string {
@@ -269,6 +306,9 @@ export function renderPlain(payload: UsagePayload, options: PlainOptions = {}): 
   if (payload.platform === "global") {
     lines.push("", ...pricingPlain(options.selectedModelID, now))
   }
+
+  const resuming = options.waiting?.filter((entry) => entry.at > now) ?? []
+  if (resuming.length > 0) lines.push("", "Resuming by itself (Esc stops the wait):", ...resumeLines(resuming, now).map((line) => `  ${line}`))
   return lines.join("\n")
 }
 
@@ -282,16 +322,24 @@ function windowText(window: WindowUsage, now: number): string {
   return `${Math.round(window.percentage)}%${suffix}`
 }
 
-/** Compact badge: the 5h window, then the weekly one — `ZAI 21% · 2h 41m · wk 1% · 5d 3h`. */
-export function badgeText(payload: UsagePayload, now: number = Date.now()): string | undefined {
+/** Sessions still on hold: the soonest wake time, and how many wait. */
+function liveWaiting(waiting: readonly Waiting[], now: number): Waiting[] {
+  return waiting.filter((entry) => entry.at > now).sort((a, b) => a.at - b.at)
+}
+
+/** Compact badge: the 5h window, then the weekly one — `ZAI 21% · 2h 41m · wk 1% · 5d 3h` — plus the resume time while sessions wait. */
+export function badgeText(payload: UsagePayload, now: number = Date.now(), waiting: readonly Waiting[] = []): string | undefined {
   const fiveHour = payload.fiveHour ? windowText(payload.fiveHour, now) : undefined
   const weekly = payload.weekly ? `wk ${windowText(payload.weekly, now)}` : undefined
   if (!fiveHour && !weekly) return undefined
-  return `ZAI ${[fiveHour, weekly, peakStatus(now).peak && "peak"].filter(Boolean).join(" · ")}`
+  const held = liveWaiting(waiting, now)
+  const resume = held.length > 0 ? `resume ${clock(held[0].at, now)}${held.length > 1 ? ` ×${held.length}` : ""}` : undefined
+  return `ZAI ${[fiveHour, weekly, peakStatus(now).peak && "peak", resume].filter(Boolean).join(" · ")}`
 }
 
-/** Badge color from the most consumed window, so a busy week still turns the badge mid-window. */
-export function badgeLevel(payload: UsagePayload): "normal" | "warning" | "error" {
+/** Badge color from the most consumed window, so a busy week still turns the badge mid-window. A session on hold is handled, so it warns rather than alarms. */
+export function badgeLevel(payload: UsagePayload, waiting: readonly Waiting[] = []): "normal" | "warning" | "error" {
+  if (waiting.some((entry) => entry.at > Date.now())) return "warning"
   const percentage = Math.max(payload.fiveHour?.percentage ?? 0, payload.weekly?.percentage ?? 0)
   if (percentage >= 90) return "error"
   if (percentage >= 60) return "warning"

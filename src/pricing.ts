@@ -23,10 +23,11 @@ export const MODEL_MULTIPLIERS: Readonly<Record<string, Multipliers>> = {
 }
 
 /**
- * Limited-time offer on docs.z.ai (Nov 24 – Dec 24, 2026): GLM-5.3-Flash
- * usage charged at half its standard rate. The promo line drops out on its own.
+ * Limited-time offer on docs.z.ai (Nov 24, 2026 – Jan 31, 2027; the docs extended it from
+ * Dec 24): GLM-5.3-Flash usage charged at half its standard rate. The promo line drops out
+ * on its own and names its last day from `endsAt`, never from a second copy of the date.
  */
-export const FLASH_PROMO = { rate: 0.5, endsAt: Date.UTC(2026, 11, 25) } as const
+export const FLASH_PROMO = { rate: 0.5, endsAt: Date.UTC(2027, 0, 31, 16) } as const // end of Jan 31, UTC+8
 
 /** Older model ids mapped onto their current successor, so legacy ids still get a multiplier. */
 const MODEL_ALIASES: Readonly<Record<string, string>> = {

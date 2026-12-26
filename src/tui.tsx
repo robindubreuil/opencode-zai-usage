@@ -1,6 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 /**
- * CLI plugin: live quota badge in the status line + `/zai` command.
+ * CLI plugin: live quota badge in the status line + `/zai` command, including
+ * when sessions held at a quota limit resume.
  *
  * Zero model calls, zero credentials. All data arrives through the
  * `zai-usage` RPC served by the server plugin in `src/index.ts`.
@@ -8,7 +9,8 @@
 
 import { Plugin } from "@opencode/plugin/tui"
 import { createSignal } from "solid-js"
-import { ZaiUsageRpc, type UsageSnapshot } from "./rpc"
+import { ZaiUsageRpc, type UsageSnapshot, type WaitingList } from "./rpc"
+import type { Waiting } from "./retry"
 import { badgeLevel, badgeText, renderPlain } from "./render"
 
 const BADGE_MAX_AGE_MS = 60_000
@@ -55,9 +57,18 @@ export default Plugin.define({
     const theme = context.theme
 
     const [snapshot, setSnapshot] = createSignal<UsageSnapshot | undefined>(undefined)
+    // Sessions the server put on hold until a quota reset; the badge shows when they resume.
+    const [waiting, setWaiting] = createSignal<readonly Waiting[]>([])
     // Ticker so countdowns in the badge stay fresh even between refreshes.
     const [tick, setTick] = createSignal(0)
-    const timer = setInterval(() => setTick((value) => value + 1), 60_000)
+    const timer = setInterval(() => {
+      setTick((value) => value + 1)
+      // A wake time that has passed means the session is asking again; the server's next event tells the rest.
+      setWaiting((list) => {
+        const live = list.filter((entry) => entry.at > Date.now())
+        return live.length === list.length ? list : live
+      })
+    }, 60_000)
 
     const get = async (maxAgeMs: number): Promise<UsageSnapshot> => {
       for (let attempt = 0; ; attempt++) {
@@ -79,37 +90,45 @@ export default Plugin.define({
         if (failureType(error) === "no_credentials") setSnapshot(undefined)
       }
     }
+    const pullWaiting = async () => {
+      try {
+        setWaiting(((await zai.waiting({})) as unknown as WaitingList).waiting)
+      } catch {
+        // The next event or reconnect restores the list.
+      }
+    }
     void pull(BADGE_MAX_AGE_MS)
+    void pullWaiting()
 
     // The server refreshes after each session goes idle and pushes updates.
     // The client's `events.on` gives up after the first failure, so drive the
     // stream ourselves: whenever it drops (boot race, server restart), wait,
     // re-pull, and subscribe again.
     const stream = new AbortController()
-    const listen = async () => {
+    const follow = async (event: "refreshed" | "waiting", apply: (data: unknown) => void, repull: () => void) => {
       for (;;) {
         try {
-          for await (const event of zai.events.subscribe("refreshed", { signal: stream.signal })) {
-            setSnapshot(event.data as unknown as UsageSnapshot)
-          }
+          for await (const update of zai.events.subscribe(event, { signal: stream.signal })) apply(update.data)
         } catch {
           // Dropped while the server was unavailable.
         }
         if (stream.signal.aborted) return
         await sleep(RECONNECT_DELAY_MS)
-        void pull(BADGE_MAX_AGE_MS)
+        repull()
       }
     }
-    void listen()
+    void follow("refreshed", (data) => setSnapshot(data as unknown as UsageSnapshot), () => void pull(BADGE_MAX_AGE_MS))
+    void follow("waiting", (data) => setWaiting((data as unknown as WaitingList).waiting), () => void pullWaiting())
 
     const removeSlot = context.ui.slot({
       append: "prompt.footer.status",
       render: () => {
         void tick()
         const current = snapshot()
-        const text = current && badgeText(current)
+        const held = waiting()
+        const text = current && badgeText(current, Date.now(), held)
         if (!current || !text) return null
-        const level = badgeLevel(current)
+        const level = badgeLevel(current, held)
         const fg =
           level === "error"
             ? theme.text.feedback.error.base
@@ -137,7 +156,7 @@ export default Plugin.define({
               // of the default `medium` dialog (measured against the v2.4.3 TUI).
               await context.ui.dialog.alert({
                 title: "Z.ai Coding Plan",
-                message: renderPlain(fresh, { selectedModelID: context.ui.model.current()?.modelID }),
+                message: renderPlain(fresh, { selectedModelID: context.ui.model.current()?.modelID, waiting: waiting() }),
               })
             } catch (error) {
               await context.ui.dialog.alert({ title: "Z.ai usage", message: describe(error) })

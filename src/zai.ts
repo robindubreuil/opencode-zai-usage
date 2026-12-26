@@ -207,10 +207,22 @@ interface Envelope {
   data?: unknown
 }
 
-async function request<T>(platform: Platform, path: string, token: string, signal: AbortSignal, query?: URLSearchParams): Promise<T> {
+/** A clock difference beyond this is a wrong local clock, not drift; trusting it would mistime every wake-up. */
+const MAX_SKEW_MS = 60 * 60_000
+
+async function request<T>(
+  platform: Platform,
+  path: string,
+  token: string,
+  signal: AbortSignal,
+  query?: URLSearchParams,
+  /** Receives how far the server's clock is ahead of the local one (ms), from the response `Date` header. */
+  onSkew?: (skewMs: number) => void,
+): Promise<T> {
   const url = new URL(`https://${PLATFORM_HOST[platform]}${path}`)
   if (query) url.search = query.toString()
 
+  const sentAt = Date.now()
   let response: Response
   try {
     response = await fetch(url, {
@@ -221,6 +233,12 @@ async function request<T>(platform: Platform, path: string, token: string, signa
     if (signal.aborted) throw error
     const reason = error instanceof Error ? error.message : String(error)
     throw new ZaiError("network", `Could not reach ${PLATFORM_HOST[platform]}: ${reason}`)
+  }
+
+  if (onSkew) {
+    const server = Date.parse(response.headers.get("date") ?? "")
+    // Whole seconds, naming the moment the response was written — about the middle of the round trip.
+    if (Number.isFinite(server)) onSkew(Math.max(-MAX_SKEW_MS, Math.min(MAX_SKEW_MS, server - (sentAt + Date.now()) / 2)))
   }
 
   if (response.status === 401 || response.status === 403) {
@@ -262,8 +280,14 @@ function window24h(now = new Date()): URLSearchParams {
 
 const QUOTA_PATH = "/api/monitor/usage/quota/limit"
 
-export async function fetchQuotaSnapshot(token: string, platform: Platform, signal: AbortSignal = new AbortController().signal): Promise<QuotaSnapshot> {
-  const data = await request<unknown>(platform, QUOTA_PATH, token, signal)
+export async function fetchQuotaSnapshot(
+  token: string,
+  platform: Platform,
+  signal: AbortSignal = new AbortController().signal,
+  /** Reset stamps are in the server's clock; this tells the caller how it relates to the local one. */
+  onSkew?: (skewMs: number) => void,
+): Promise<QuotaSnapshot> {
+  const data = await request<unknown>(platform, QUOTA_PATH, token, signal, undefined, onSkew)
   return parseQuota(data)
 }
 

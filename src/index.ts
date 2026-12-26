@@ -1,15 +1,21 @@
 /**
- * Server plugin: `zai_usage` tool + `zai-usage` RPC.
+ * Server plugin: `zai_usage` tool, `zai-usage` RPC, and the quota retry policy.
  *
  * Credentials come from OpenCode's integration layer — never from the
  * filesystem. One quota fetch is shared by every consumer (tool calls, badge,
- * dialog) behind a TTL cache, deduplicated in flight, and refreshed whenever
- * a session goes idle.
+ * dialog, retry decisions) behind a TTL cache, deduplicated in flight, and
+ * refreshed whenever a session goes idle.
+ *
+ * A session that hits a Z.ai quota limit is held until the window resets
+ * instead of failing its step — `retry.ts` decides for how long — so it
+ * resumes on its own. Sessions on hold are listed over RPC for the badge
+ * and the `/zai` dialog, and `zai_usage` can block until the reset.
  */
 
 import { Plugin } from "@opencode/plugin"
 import { ZaiUsageRpc, type UsageSnapshot } from "./rpc"
-import { renderMarkdown } from "./render"
+import { clock, countdown, isExhausted, renderMarkdown } from "./render"
+import { RESET_GRACE_MS, RetryPolicy, classify, type Decision, type QuotaWindow, type Waiting } from "./retry"
 import {
   CredentialsError,
   ZaiError,
@@ -35,6 +41,18 @@ const TOOL_MAX_AGE_MS = 10_000
 const REFRESH_MIN_AGE_MS = 30_000
 /** Guaranteed refresh floor covering usage that never fires local events. */
 const DRIFT_INTERVAL_MS = 5 * 60_000
+/** A `wait: true` call re-checks the quota this often … */
+const WAIT_SLICE_MS = 60_000
+/** … and never waits for a reset further away than this. */
+const WAIT_MAX_MS = 6 * 60 * 60_000
+/** A session still listed this long after its wake time did not resume; it stops showing. */
+const WAITING_LINGER_MS = 10 * 60_000
+
+const SECOND = 1_000
+
+/** Only an answer the host can act on replaces its own decision. */
+const usable = (decision: Decision): decision is { readonly retry: false } | { readonly retry: true; readonly delay: number } =>
+  !decision.retry || (decision.delay !== undefined && Number.isFinite(decision.delay) && decision.delay >= 0)
 
 interface Credentials {
   readonly token: string
@@ -58,6 +76,8 @@ export default Plugin.define({
   async setup(ctx) {
     // Env fallback platform only matters when no integration connection exists.
     const envPlatform: Platform = ctx.options?.platform === "cn" ? "cn" : "global"
+    /** Z.ai provider ids are the same ids as the integrations holding their credentials. */
+    const providerPlatform: ReadonlyMap<string, Platform> = new Map(Object.entries(INTEGRATION_PLATFORM))
 
     const resolveCredentials = async (): Promise<Credentials | undefined> => {
       for (const id of INTEGRATION_IDS) {
@@ -77,13 +97,21 @@ export default Plugin.define({
       return token ? { token, platform: envPlatform } : undefined
     }
 
+    const policy = new RetryPolicy()
+    /** The provider's clock minus the local one, as last measured on a quota response. */
+    let skewMs = 0
+    /** Now in the provider's clock — the clock its reset stamps are in. */
+    const providerNow = () => Date.now() + skewMs
+
     let cache: { snapshot: UsageSnapshot; at: number } | undefined
     let inflight: Promise<UsageSnapshot> | undefined
 
     const fetchSnapshot = async (): Promise<UsageSnapshot> => {
       const credentials = await resolveCredentials()
       if (!credentials) throw new CredentialsError()
-      const quota = await fetchQuotaSnapshot(credentials.token, credentials.platform)
+      const quota = await fetchQuotaSnapshot(credentials.token, credentials.platform, undefined, (skew) => {
+        skewMs = skew
+      })
       const snapshot: UsageSnapshot = { ...quota, platform: credentials.platform, fetchedAt: Date.now() }
       cache = { snapshot, at: Date.now() }
       await registration.events.emit("refreshed", snapshot)
@@ -96,6 +124,51 @@ export default Plugin.define({
         inflight = undefined
       })
       return inflight
+    }
+
+    const refreshIfStale = (minAgeMs: number) => {
+      if (!cache || Date.now() - cache.at > minAgeMs) void refresh().catch(() => {})
+    }
+
+    // --- sessions on hold ----------------------------------------------------
+    //
+    // `at` is in the local clock, like the host's events: it is a time to show
+    // the user, not a reset stamp.
+
+    /** Sessions on hold, soonest wake first. */
+    const currentWaiting = (): Waiting[] => [...waiting.values()].sort((a, b) => a.at - b.at)
+    const waiting = new Map<string, Waiting>()
+    const expiry = new Map<string, NodeJS.Timeout>()
+    const emitWaiting = () => void registration.events.emit("waiting", { waiting: currentWaiting() }).catch(() => {})
+
+    const forgetWaiting = (sessionID: string) => {
+      clearTimeout(expiry.get(sessionID))
+      expiry.delete(sessionID)
+      if (waiting.delete(sessionID)) emitWaiting()
+    }
+
+    const trackWaiting = (entry: Waiting) => {
+      clearTimeout(expiry.get(entry.sessionID))
+      waiting.set(entry.sessionID, entry)
+      expiry.set(entry.sessionID, setTimeout(forgetWaiting, Math.max(0, entry.at + WAITING_LINGER_MS - Date.now()), entry.sessionID))
+      emitWaiting()
+      if (entry.resetAt !== undefined) scheduleResetPoll(entry.resetAt)
+    }
+
+    // One refresh just after each reset, so the badge shows the new window even
+    // when no local session asks again.
+    const resetTimers = new Map<number, NodeJS.Timeout>()
+    const scheduleResetPoll = (resetAt: number) => {
+      const stamp = Math.floor(resetAt / SECOND)
+      if (resetTimers.has(stamp)) return
+      const delay = Math.max(0, resetAt + RESET_GRACE_MS - skewMs - Date.now())
+      resetTimers.set(
+        stamp,
+        setTimeout(() => {
+          resetTimers.delete(stamp)
+          refreshIfStale(0)
+        }, delay),
+      )
     }
 
     const registration = await ctx.rpc.register(ZaiUsageRpc, {
@@ -112,13 +185,144 @@ export default Plugin.define({
           return context.error("unavailable", message, { message })
         }
       },
+      waiting: async () => ({ waiting: currentWaiting() }),
     })
+
+    // The host asks once per failed attempt and goes with the last answer.
+    try {
+      await ctx.session.hook("retry", (retry) => {
+        try {
+          const platform = providerPlatform.get(retry.model.providerID)
+          if (!platform) return
+          const plan = classify(retry.error)
+          const { decision, waiting: held } = policy.decide({
+            providerID: retry.model.providerID,
+            sessionID: retry.sessionID,
+            plan,
+            attempt: retry.attempt,
+            base: retry.decision,
+            now: providerNow(),
+            snapshot: cache?.snapshot,
+            platform,
+          })
+          if (!usable(decision)) return
+          retry.decision = decision
+          if (held && decision.retry) trackWaiting({ ...held, at: Date.now() + decision.delay })
+          // The usage API is the fallback reset time when an error names none: keep it current.
+          if (plan.kind === "quota") refreshIfStale(0)
+        } catch {
+          // A fault in the policy must not take the host's own retry down with it.
+        }
+      })
+    } catch (error) {
+      console.error(`[zai-usage] retry hook unavailable: ${explain(error)}`)
+    }
+
+    // --- waiting inside the tool ---------------------------------------------
+
+    /** The earliest exhausted window whose reset is known, still ahead, and near enough to be worth waiting for. */
+    const exhaustedWindow = (snapshot: UsageSnapshot): { window: QuotaWindow; resetAt: number } | undefined => {
+      const now = providerNow()
+      const soonest = (["fiveHour", "weekly"] as const)
+        .flatMap((window) => {
+          const resetAt = snapshot[window]?.resetAt
+          return isExhausted(snapshot[window]) && resetAt !== undefined && resetAt > now && resetAt - now <= WAIT_MAX_MS ? [{ window, resetAt }] : []
+        })
+        .sort((a, b) => a.resetAt - b.resetAt)
+      return soonest[0]
+    }
+
+    interface Watcher {
+      users: number
+      /** Resolves once the window is no longer exhausted. */
+      done: Promise<void>
+      resolve: () => void
+      timer: NodeJS.Timeout | undefined
+    }
+
+    /** One poll loop per reset, shared by every waiter: a slice costs one fetch however many sessions wait. */
+    const watchers = new Map<string, Watcher>()
+    const joinWatcher = (key: string, resetAt: number): Promise<void> => {
+      const existing = watchers.get(key)
+      if (existing) {
+        existing.users++
+        return existing.done
+      }
+      let resolve!: () => void
+      const watcher: Watcher = { users: 1, done: new Promise<void>((done) => (resolve = done)), resolve, timer: undefined }
+      watchers.set(key, watcher)
+      const poll = async () => {
+        try {
+          const current = exhaustedWindow(await refresh())
+          if (!current || current.resetAt !== resetAt) watcher.resolve()
+        } catch {
+          // Unreachable for now; the next slice may succeed.
+        }
+        if (watchers.get(key) === watcher) watcher.timer = setTimeout(poll, WAIT_SLICE_MS)
+      }
+      watcher.timer = setTimeout(poll, WAIT_SLICE_MS)
+      return watcher.done
+    }
+    const leaveWatcher = (key: string) => {
+      const watcher = watchers.get(key)
+      if (!watcher || --watcher.users > 0) return
+      clearTimeout(watcher.timer)
+      watchers.delete(key)
+    }
+
+    type Outcome = "reset" | "recovered" | "stopped"
+
+    /** Waits for `resetAt` (provider clock), ending early once the window recovers or the call is stopped. */
+    const waitUntil = (key: string, resetAt: number, signal: AbortSignal): Promise<Outcome> =>
+      new Promise((resolve) => {
+        // Once only, and it leaves only a watcher it joined: the watcher is shared, and its
+        // poll can still resolve after a guard or a stop has ended this wait.
+        let joined = false
+        let finished = false
+        const finish = (outcome: Outcome) => {
+          if (finished) return
+          finished = true
+          clearTimeout(guard)
+          signal.removeEventListener("abort", stop)
+          if (joined) leaveWatcher(key)
+          resolve(outcome)
+        }
+        const stop = () => finish("stopped")
+        const guard = setTimeout(() => finish("reset"), Math.max(0, resetAt - skewMs - Date.now()))
+        if (signal.aborted) return stop()
+        signal.addEventListener("abort", stop, { once: true })
+        joined = true
+        void joinWatcher(key, resetAt).then(() => finish("recovered"))
+      })
+
+    const waitForReset = async (snapshot: UsageSnapshot, signal: AbortSignal): Promise<string> => {
+      const started = Date.now()
+      const target = exhaustedWindow(snapshot)
+      // Nothing to wait for: the report alone says whether a window is exhausted.
+      if (!target) return renderMarkdown(snapshot)
+
+      const { window, resetAt } = target
+      const outcome = await waitUntil(`${window}:${Math.floor(resetAt / SECOND)}`, resetAt, signal)
+      // Fresh numbers for the verdict; if they cannot be had, the last known ones still tell the story.
+      snapshot = await refresh().catch(() => snapshot)
+
+      const label = window === "fiveHour" ? "5-hour" : "weekly"
+      const reset = clock(resetAt - skewMs)
+      const spent = countdown(Date.now() - started)
+      if (outcome === "recovered") return renderMarkdown(snapshot, { headline: `The ${label} window is no longer exhausted (checked after ${spent}).` })
+      if (outcome === "stopped") {
+        return renderMarkdown(snapshot, { headline: `Stopped waiting after ${spent}. The ${label} window resets at ${reset}.` })
+      }
+      // The usage API only turns over once a request is served, so it can still read 100% here.
+      const lag = isExhausted(snapshot[window]) ? " The usage API still shows it exhausted — it lags until a request is served; try now." : ""
+      return renderMarkdown(snapshot, { headline: `Waited ${spent} for the ${label} window to reset (${reset}).${lag}` })
+    }
 
     await ctx.tool.transform((editor) => {
       editor.add({
         name: "zai_usage",
         description:
-          "Report the user's Z.ai GLM Coding Plan quota — 5-hour token window, weekly limit, and MCP tool usage, with reset times. Use when asked about quota, usage, limits, or remaining credits.",
+          "Report the user's Z.ai GLM Coding Plan quota — 5-hour token window, weekly limit, and MCP tool usage, with reset times. Use when asked about quota, usage, limits, or remaining credits, and to check whether an exhausted window has recovered. wait: true blocks until it resets.",
         input: {
           type: "object",
           properties: {
@@ -126,19 +330,26 @@ export default Plugin.define({
               type: "boolean",
               description: "Include the 24-hour model and tool usage breakdown (two extra API calls)",
             },
+            wait: {
+              type: "boolean",
+              description: "Block until an exhausted window resets (up to 6 h away; re-checks every minute)",
+            },
           },
           additionalProperties: false,
         },
         async execute(args, context) {
-          const { detail } = args as { detail?: boolean }
+          // Reading the signal opts the call into a cooperative stop, which a long wait needs.
+          const signal = context.signal
+          const { detail, wait } = args as { detail?: boolean; wait?: boolean }
 
           let snapshot: UsageSnapshot
           try {
-            snapshot = cache && Date.now() - cache.at <= TOOL_MAX_AGE_MS ? cache.snapshot : await refresh()
+            snapshot = wait || !cache || Date.now() - cache.at > TOOL_MAX_AGE_MS ? await refresh() : cache.snapshot
           } catch (error) {
             throw new Error(explain(error))
           }
 
+          if (wait) return { content: await waitForReset(snapshot, signal) }
           if (!detail) return { content: renderMarkdown(snapshot) }
 
           // The primary quota call already succeeded; detail rows degrade gracefully.
@@ -174,21 +385,27 @@ export default Plugin.define({
     //
     // `session.usage.updated` fires on every model call of every session —
     // including parallel ones — so refreshes track live consumption mid-run.
-    // `session.idle` covers anything that slips through. Both share the same
-    // age gate and in-flight dedup, capping fetches at one per REFRESH_MIN_AGE_MS.
-    // The drift interval guarantees convergence for usage that happens outside
-    // this instance (another machine or tool on the same plan).
-    const refreshIfStale = (minAgeMs: number) => {
-      if (!cache || Date.now() - cache.at > minAgeMs) void refresh().catch(() => {})
-    }
+    // `session.idle` covers anything that slips through, and ends a hold.
+    // Both share the same age gate and in-flight dedup, capping fetches at one
+    // per REFRESH_MIN_AGE_MS. The drift interval guarantees convergence for
+    // usage that happens outside this instance (another machine or tool on the
+    // same plan).
 
     // The host honors `types` by registering a typed subscription on its event bus (verified
     // against the v2.4.3 bundle), so the loop only wakes for these — plus the stream's own
     // `server.connected`, when a refetch after a reconnect is welcome.
     const controller = new AbortController()
     void (async () => {
-      for await (const _event of ctx.event.subscribe({ types: ["session.usage.updated", "session.idle"], signal: controller.signal })) {
-        refreshIfStale(REFRESH_MIN_AGE_MS)
+      for await (const event of ctx.event.subscribe({
+        types: ["session.usage.updated", "session.idle", "session.retry.scheduled"],
+        signal: controller.signal,
+      })) {
+        if (event.type === "session.idle") forgetWaiting(event.data.sessionID)
+        else if (event.type === "session.retry.scheduled") {
+          // The host's final instant rules. A session retried for other reasons is not ours to list.
+          const held = waiting.get(event.data.sessionID)
+          if (held) trackWaiting({ ...held, at: event.data.at })
+        } else refreshIfStale(REFRESH_MIN_AGE_MS)
       }
     })()
 
@@ -201,6 +418,9 @@ export default Plugin.define({
 
     return () => {
       clearInterval(driftTimer)
+      for (const timer of resetTimers.values()) clearTimeout(timer)
+      for (const timer of expiry.values()) clearTimeout(timer)
+      for (const watcher of watchers.values()) clearTimeout(watcher.timer)
       controller.abort()
     }
   },
