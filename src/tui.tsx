@@ -8,6 +8,7 @@
  */
 
 import { Plugin } from "@opencode/plugin/tui"
+import type { Renderable } from "@opentui/core"
 import { createSignal } from "solid-js"
 import { ZaiUsageRpc, type UsageSnapshot, type WaitingList } from "./rpc"
 import type { Waiting } from "./retry"
@@ -17,11 +18,11 @@ import { peakStatus } from "./pricing"
 const BADGE_MAX_AGE_MS = 60_000
 const DIALOG_MAX_AGE_MS = 15_000
 /**
- * Below this many columns the badge leaves out its `peak` tag. On the host's
- * status row (2.6.7) the directory gets `columns - 79` while the tag is shown
- * and `columns - 73` without it, so at 80 columns the tag would leave it none.
+ * Columns the badge leaves to the directory it shares the status row with:
+ * enough for the tail of a path (`/…/projects/zlink`), which the host keeps
+ * by truncating from the front. The badge steps down to fit the rest.
  */
-const PEAK_MIN_COLS = 90
+const DIRECTORY_MIN_COLS = 14
 
 /**
  * Right after startup the server is still booting: TUI RPC calls are
@@ -99,10 +100,34 @@ export default Plugin.define({
     // Countdowns, peak hours and wake times pass on their own schedule: one
     // timer, re-armed for whichever comes next, re-renders the badge right then.
     const [tick, setTick] = createSignal(0)
-    // The terminal is resized without notice; the badge follows its width.
-    const [columns, setColumns] = createSignal(process.stdout.columns ?? Number.POSITIVE_INFINITY)
-    const resized = () => setColumns(process.stdout.columns ?? Number.POSITIVE_INFINITY)
-    process.stdout.on("resize", resized)
+    /**
+     * Width of the status cell the badge shares with the directory, as the
+     * host lays it out (measured on 2.6.7): about 40 columns on the home
+     * screen, whose prompt keeps an 80-column box and centres it in wider
+     * terminals, and in a session whatever the view leaves beside its key
+     * hints. An empty box stretched across the row reports the row's width on
+     * every resize; the badge reports where it landed, and what the host keeps
+     * to its right is whatever the row does not give it. Undefined until both
+     * are known, and the badge then shows in full.
+     */
+    const [cell, setCell] = createSignal<number | undefined>(undefined)
+    let row: number | undefined
+    let rightOfBadge: number | undefined
+    const measure = () => row !== undefined && rightOfBadge !== undefined && setCell(row - rightOfBadge)
+    const senseRow = function (this: Renderable) {
+      row = this.width
+      measure()
+    }
+    const senseBadge = function (this: Renderable) {
+      // `x` counts from the root and the row may sit anywhere, so the badge's
+      // offset is read against its own row.
+      const rowBox = this.parent
+      if (rowBox) {
+        row = rowBox.width
+        rightOfBadge = rowBox.width - (this.x - rowBox.x) - this.width
+      }
+      measure()
+    }
     let due: NodeJS.Timeout | undefined
     /** The instant a countdown to `resetAt` next changes: its minute marks are set by the reset, not by the wall clock. */
     const nextFlip = (resetAt: number | undefined, now: number): number | undefined =>
@@ -235,8 +260,9 @@ export default Plugin.define({
         void tick()
         const current = snapshot()
         const held = waiting()
-        const text = current && badgeText(current, Date.now(), held, { narrow: columns() < PEAK_MIN_COLS })
-        if (!current || !text) return null
+        const width = cell()
+        const text = current && badgeText(current, Date.now(), held, { maxWidth: width === undefined ? undefined : width - DIRECTORY_MIN_COLS })
+        if (!current || !text) return <box position="absolute" left={0} right={0} height={0} onSizeChange={senseRow} />
         const level = badgeLevel(current, held)
         const fg =
           level === "error"
@@ -245,11 +271,14 @@ export default Plugin.define({
               ? theme.text.feedback.warning.base
               : theme.text.muted
         return (
-          <box style={{ flexShrink: 0 }}>
-            <text fg={fg} wrapMode="none">
-              {text}
-            </text>
-          </box>
+          <>
+            <box position="absolute" left={0} right={0} height={0} onSizeChange={senseRow} />
+            <box style={{ flexShrink: 0 }} onSizeChange={senseBadge}>
+              <text fg={fg} wrapMode="none">
+                {text}
+              </text>
+            </box>
+          </>
         )
       },
     })
@@ -282,7 +311,6 @@ export default Plugin.define({
     }))
 
     return () => {
-      process.stdout.off("resize", resized)
       clearTimeout(due)
       stream.abort()
       removeSlot()

@@ -12,7 +12,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { FLASH_PROMO } from "../src/pricing"
-import { badgeLevel, badgeText, clock, renderMarkdown, renderPlain } from "../src/render"
+import { badgeLevel, badgeText, clock, countdown, renderMarkdown, renderPlain, type UsagePayload } from "../src/render"
 import type { UsageSnapshot } from "../src/rpc"
 import {
   DUE_RETRY_MS,
@@ -235,9 +235,47 @@ const held: Waiting[] = [
 const badge = badgeText(burnt, NOW, held)!
 check("badge shows the soonest resume time and counts the rest", badge.endsWith(` · resume ${clock(RESET_5H + RESET_GRACE_MS, NOW)} ×2`), badge)
 check("a stale hold leaves the badge", badgeText(burnt, NOW, [{ ...held[0], at: NOW - 1 }]) === badgeText(burnt, NOW))
-// A weekday at 15:00 in Singapore: peak hours on the global plan.
-const inPeak = badgeText(burnt, Date.UTC(2026, 11, 16, 7), [])!
-check("peak hours are tagged, unless the terminal is narrow", inPeak.endsWith(" · peak") && badgeText(burnt, Date.UTC(2026, 11, 16, 7), [], { narrow: true }) === inPeak.slice(0, -" · peak".length))
+// A weekday at 15:00 in Singapore: peak hours on the global plan, both windows still running.
+const peakNow = Date.UTC(2026, 11, 16, 7)
+const live = { ...burnt, fiveHour: { percentage: 100, resetAt: peakNow + HOUR }, weekly: { percentage: 12, resetAt: peakNow + 3 * 24 * HOUR } }
+const inPeak = badgeText(live, peakNow)!
+check("peak hours are tagged", inPeak.endsWith(" · peak"), inPeak)
+// The badge steps down to the columns it is given, dropping the least important tags first: every rung fits its own width, one column less shows the next.
+const width = (text: string) => [...text].length
+const pct = (window: { percentage: number }) => `${Math.round(window.percentage)}%`
+const share = (window: { percentage: number; resetAt: number }, at = peakNow) => `${pct(window)} · ${countdown(window.resetAt - at)}`
+const resume = (at: number, now: number, count = 1) => `resume ${clock(at, now)}${count > 1 ? ` ×${count}` : ""}`
+const fitted = (maxWidth: number, at = peakNow, wait: readonly Waiting[] = [], payload: UsagePayload = live) => badgeText(payload, at, wait, { maxWidth })!
+const steps = (rungs: (string | undefined)[], at = peakNow, wait: readonly Waiting[] = [], payload: UsagePayload = live) => {
+  const distinct = rungs.filter((rung, i): rung is string => rung !== undefined && rung !== rungs[i - 1])
+  return distinct.every((rung, i) => fitted(width(rung), at, wait, payload) === rung && fitted(width(rung) - 1, at, wait, payload) === distinct[i + 1])
+}
+check("a budget that fits costs nothing", fitted(width(inPeak)) === inPeak)
+check(
+  "the peak tag goes first, then the weekly countdown, the 5-hour one, the weekly share, then nothing",
+  steps([inPeak, `ZAI ${share(live.fiveHour)} · wk ${share(live.weekly)}`, `ZAI ${share(live.fiveHour)} · wk ${pct(live.weekly)}`, `ZAI ${pct(live.fiveHour)} · wk ${pct(live.weekly)}`, `ZAI ${pct(live.fiveHour)}`]),
+  [fitted(width(inPeak) - 1), fitted(7)],
+)
+const resumeAt = clock(RESET_5H + RESET_GRACE_MS, NOW)
+const heldPeak = held.map((entry, i) => ({ ...entry, at: peakNow + HOUR + i * MINUTE }))
+const heldRungs = (count: number) => [
+  `ZAI ${pct(live.fiveHour)} · wk ${pct(live.weekly)} · peak · ${resume(peakNow + HOUR, peakNow, count)}`,
+  `ZAI ${pct(live.fiveHour)} · wk ${pct(live.weekly)} · ${resume(peakNow + HOUR, peakNow, count)}`,
+  `ZAI ${pct(live.fiveHour)} · ${resume(peakNow + HOUR, peakNow, count)}`,
+  `ZAI · ${resume(peakNow + HOUR, peakNow, count)}`,
+  `ZAI ${pct(live.fiveHour)}`,
+]
+check(
+  "while sessions wait the resume time outlives every share",
+  badge.endsWith(` · resume ${resumeAt} ×2`) && steps(heldRungs(2), peakNow, heldPeak) && steps(heldRungs(1), peakNow, heldPeak.slice(0, 1)),
+  [fitted(20, peakNow, heldPeak), fitted(7, peakNow, heldPeak)],
+)
+const weeklyOnly = { ...burnt, fiveHour: undefined }
+check(
+  "a weekly-only plan reads the same",
+  badgeText(weeklyOnly, NOW) === `ZAI wk ${share(burnt.weekly, NOW)}` && steps([`ZAI wk ${pct(burnt.weekly)} · ${resume(RESET_5H + RESET_GRACE_MS, NOW)}`, `ZAI · ${resume(RESET_5H + RESET_GRACE_MS, NOW)}`, `ZAI wk ${pct(burnt.weekly)}`], NOW, [held[0]], weeklyOnly),
+  [badgeText(weeklyOnly, NOW), badgeText(weeklyOnly, NOW, [held[0]], { maxWidth: 17 })],
+)
 check("a hold warns rather than alarms", badgeLevel(burnt, [{ ...held[0], at: Date.now() + HOUR }]) === "warning" && badgeLevel(burnt) === "error")
 
 const report = renderMarkdown(burnt, { now: NOW })

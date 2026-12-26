@@ -329,16 +329,26 @@ function liveWaiting(waiting: readonly Waiting[], now: number): Waiting[] {
 
 /** Options for {@link badgeText}. */
 export interface BadgeOptions {
-  /** A narrow terminal: the `peak` tag is left out, as it would cost the status row its directory. */
-  narrow?: boolean
+  /**
+   * Columns the badge may take. Tags are left out, least important first, until it fits;
+   * with nothing left but the `ZAI` label it is not shown at all.
+   */
+  maxWidth?: number
 }
 
+/** Terminal columns of a badge: every character in it is one column wide. */
+const cols = (text: string) => [...text].length
+
 /**
- * Compact badge for the footer's status slot, which is some 38 columns wide.
- * At rest the 5-hour window, then the weekly one: `ZAI 21% · 2h 41m · wk 1% · 5d 3h`,
- * plus ` · peak` during peak hours unless the terminal is narrow.
+ * Compact badge for the footer's status slot, where it shares one cell with
+ * the directory. At rest the 5-hour window, then the weekly one:
+ * `ZAI 21% · 2h 41m · wk 1% · 5d 3h`, plus ` · peak` during peak hours.
  * While sessions wait, when they resume takes the countdowns' place — it is
  * the reset that matters now: `ZAI 21% · wk 1% · resume 19:39`.
+ *
+ * Given `maxWidth`, the badge steps down to what fits: the peak tag and the
+ * weekly countdown go first, then the 5-hour countdown, then the weekly
+ * percentage, then (while sessions wait) everything but the resume time.
  */
 export function badgeText(
   payload: UsagePayload,
@@ -351,15 +361,19 @@ export function badgeText(
   if (!fiveHour && !weekly) return undefined
   const held = liveWaiting(waiting, now)
   const resume = held.length > 0 ? `resume ${clock(held[0].at, now)}${held.length > 1 ? ` ×${held.length}` : ""}` : undefined
-  const withReset = resume === undefined
-  return `ZAI ${[
-    fiveHour && windowText(fiveHour, now, withReset),
-    weekly && `wk ${windowText(weekly, now, withReset)}`,
-    !options.narrow && peakStatus(now).peak && "peak",
-    resume,
-  ]
-    .filter(Boolean)
-    .join(" · ")}`
+  const line = (...tags: (string | false | undefined)[]) => `ZAI ${tags.filter(Boolean).join(" · ")}`
+  const atRest = resume === undefined
+  const five = fiveHour && windowText(fiveHour, now, atRest)
+  const week = weekly && `wk ${windowText(weekly, now, atRest)}`
+  const fiveOnly = fiveHour && `${Math.round(fiveHour.percentage)}%`
+  const weekOnly = weekly && `wk ${Math.round(weekly.percentage)}%`
+  const peak = peakStatus(now).peak && "peak"
+  const bare = line(fiveOnly ?? weekOnly)
+  const ladder =
+    resume === undefined
+      ? [line(five, week, peak), line(five, week), line(five, weekOnly), line(fiveOnly, weekOnly), bare]
+      : [line(five, week, peak, resume), line(five, week, resume), five && line(five, resume), `ZAI · ${resume}`, bare]
+  return ladder.find((text) => text !== undefined && (options.maxWidth === undefined || cols(text) <= options.maxWidth))
 }
 
 /** Badge color from the most consumed window, so a busy week still turns the badge mid-window. A session on hold is handled, so it warns rather than alarms. */
