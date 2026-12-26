@@ -224,7 +224,6 @@ export default Plugin.define({
             base: retry.decision,
             now: providerNow(),
             snapshot: current?.last,
-            platform,
           })
           if (!usable(decision)) return
           retry.decision = decision

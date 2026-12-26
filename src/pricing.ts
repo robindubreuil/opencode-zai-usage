@@ -1,12 +1,11 @@
 /**
- * GLM Coding Plan pricing facts.
+ * GLM Coding Plan pricing facts — the same on both plans.
  *
- * Source of truth: https://docs.z.ai/devpack/overview (checked 2026-12).
+ * Sources: https://docs.z.ai/devpack/overview and
+ * https://docs.bigmodel.cn/cn/coding-plan/overview (both checked 2026-12:
+ * one credit table, one set of coefficients, one peak window, one Flash offer).
  * These are reference values for display only — never used to fabricate
  * live quota numbers, which always come from the monitoring API.
- *
- * Global plan only. The China plan (open.bigmodel.cn) has different,
- * undocumented terms and gets no pricing block rather than a guess.
  */
 
 export interface Multipliers {

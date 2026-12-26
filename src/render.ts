@@ -233,8 +233,7 @@ export function renderMarkdown(payload: UsagePayload, options: MarkdownOptions =
     lines.push(`**24h tools**: ${thousands(options.tools.searches)} searches · ${thousands(options.tools.webReads)} web reads · ${thousands(options.tools.zread)} zread`)
   }
 
-  // Pricing facts are documented for the global plan only.
-  if (options.pricing && payload.platform !== "cn") {
+  if (options.pricing) {
     lines.push("", ...pricingLines(options.selectedModelID, now, false))
   }
   const hint = options.headline ? undefined : hintLine(payload)
@@ -303,9 +302,7 @@ export function renderPlain(payload: UsagePayload, options: PlainOptions = {}): 
   const credits = creditsLine(payload, true)
   if (credits) lines.push("", `Credits  ${credits}`)
 
-  if (payload.platform === "global") {
-    lines.push("", ...pricingPlain(options.selectedModelID, now))
-  }
+  lines.push("", ...pricingPlain(options.selectedModelID, now))
 
   const resuming = options.waiting?.filter((entry) => entry.at > now) ?? []
   if (resuming.length > 0) lines.push("", "Resuming by itself (Esc stops the wait):", ...resumeLines(resuming, now).map((line) => `  ${line}`))

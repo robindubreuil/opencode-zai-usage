@@ -194,13 +194,12 @@ check("malformed body on a 5xx is transient", same(classify({ status: 502, respo
   check("tails of different sessions are spaced", late("ses_a") === TAIL_MAX_MS && late("ses_b") === TAIL_MAX_MS + MIN_GAP_MS && late("ses_c") === TAIL_MAX_MS + 2 * MIN_GAP_MS)
 }
 {
-  // Wednesday Dec 16 2026, 15:00 Beijing — peak hours on the global plan.
+  // Wednesday Dec 16 2026, 15:00 Beijing — peak hours, on both plans.
   const peak = Date.UTC(2026, 11, 16, 7, 0, 0)
   const plan: Plan = { kind: "quota", window: "fiveHour", resetAt: peak }
-  const at = (policy: RetryPolicy, platform: "global" | "cn") => policy.decide(input(plan, { now: peak - HOUR, platform })).decision.delay!
-  check("default: resume at the reset, peak or not", at(new RetryPolicy({ random: fixed(0) }), "global") === HOUR + RESET_GRACE_MS)
-  check("deferPeak holds until peak ends", at(new RetryPolicy({ random: fixed(0), deferPeak: true }), "global") === 4 * HOUR + RESET_GRACE_MS)
-  check("deferPeak leaves the CN plan alone", at(new RetryPolicy({ random: fixed(0), deferPeak: true }), "cn") === HOUR + RESET_GRACE_MS)
+  const at = (policy: RetryPolicy) => policy.decide(input(plan, { now: peak - HOUR })).decision.delay!
+  check("default: resume at the reset, peak or not", at(new RetryPolicy({ random: fixed(0) })) === HOUR + RESET_GRACE_MS)
+  check("deferPeak holds until peak ends", at(new RetryPolicy({ random: fixed(0), deferPeak: true })) === 4 * HOUR + RESET_GRACE_MS)
 }
 check("MAX_WAITS_PER_SESSION is 3", MAX_WAITS_PER_SESSION === 3)
 
@@ -305,6 +304,11 @@ const offered = renderPlain(burnt, { now: offering })
 check("the promo line names the offer's last day", offered.includes(`Promo · GLM-5.3-Flash · 0.5× credits until ${lastOfferDay}`), offered)
 check("… and still fits the dialog", Math.max(...offered.split("\n").map((line) => line.length)) <= 49, offered)
 check("… in the report's pricing block too", renderMarkdown(burnt, { now: offering, pricing: true }).includes(`0.5× credits until ${lastOfferDay}`))
+{
+  // The China plan publishes the same table, so it gets the same pricing.
+  const china = { ...burnt, platform: "cn" as const }
+  check("… on the China plan too, dialog and report", renderPlain(china, { now: offering }).includes(`0.5× credits until ${lastOfferDay}`) && renderMarkdown(china, { now: offering, pricing: true }).includes(`0.5× credits until ${lastOfferDay}`))
+}
 check("… and drops out once the offer has ended", !renderPlain(burnt, { now: FLASH_PROMO.endsAt }).includes("Promo"))
 
 // --- store: one cache per account, shared by every location ------------------

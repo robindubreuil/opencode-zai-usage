@@ -13,7 +13,7 @@
  */
 
 import { peakStatus } from "./pricing"
-import type { Platform, WindowUsage } from "./zai"
+import type { WindowUsage } from "./zai"
 
 /** The slice of the host's error the policy reads — structural, so tests need no host types. */
 export interface ErrorLike {
@@ -218,7 +218,6 @@ export interface DecideInput {
   readonly now: number
   /** Last known windows — the fallback reset time when the error names none. */
   readonly snapshot?: { readonly fiveHour?: WindowUsage; readonly weekly?: WindowUsage }
-  readonly platform?: Platform
 }
 
 export interface DecisionResult {
@@ -252,7 +251,7 @@ export function holdOf(sessionID: string, error: ErrorLike, at: number, snapshot
 
 export interface PolicyOptions {
   readonly random?: () => number
-  /** Hold through peak hours (global plan only): credits cost half off-peak. */
+  /** Hold through peak hours: credits cost half off-peak, on both plans. */
   readonly deferPeak?: boolean
 }
 
@@ -307,7 +306,7 @@ export class RetryPolicy {
 
       const spread = (target: number) => target + RESET_GRACE_MS + random() * WAKE_SPREAD_MS
       let wake = spread(resetAt)
-      if (this.options.deferPeak && input.platform !== "cn") {
+      if (this.options.deferPeak) {
         const peak = peakStatus(wake)
         if (peak.peak && peak.transitionsAt - now <= MAX_HOLD_MS) wake = spread(peak.transitionsAt)
       }
